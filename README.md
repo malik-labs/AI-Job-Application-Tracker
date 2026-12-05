@@ -73,7 +73,6 @@ The first version was a working but plain spreadsheet. I then added a design lay
 
 <p align="center">
 <img src="images/discord-alerts.png" alt="Discord channel: connection test, a self-reported error, and a new application alert with summary and email link"/>
-<br><sub>The email link and Gmail address are hidden. The company name has been changed.</sub>
 </p>
 
 The first message is the connection test from `setup`. The 🛠️ message is a safety net doing its job: Discord briefly rate-limited the webhook (error 1015), and instead of failing silently the tracker reported it. The last message is a real application alert, with the company, role, what happened and a link that opens the original email.
