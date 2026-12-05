@@ -32,6 +32,8 @@ const CONFIG = {
   REMINDER_DAYS: [7, 4, 1, 0],     // days-before-deadline to remind you
   BACKFILL_DAYS: 30,               // first run imports the last 30 days of emails
   MAX_EMAILS_PER_RUN: 20,
+  MAX_AI_CALLS_PER_RUN: 40,        // cap per 10-minute run; anything left is picked up next run
+  RUN_BUDGET_SECONDS: 240,         // stop safely well before Google's 6-minute limit
   // Forwarding watchdog. canary-sender.gs runs in a SECOND Google account and emails your
   // job inbox every few hours; if a test stops arriving, Outlook forwarding has paused.
   CANARY_TAG: '[JT-CANARY]',
@@ -456,8 +458,11 @@ function processNewEmails_() {
 
   let lastDoneMs = lastScan;
   let stoppedEarly = false;
+  const ctx = { apps, log, props, hook, apiKey, addrs, processed, processedRfc, startMs, aiCalls: 0,
+    skip: CONFIG.SKIP_SENDERS.map(x => x.toLowerCase()) };
 
   for (const m of batch) {
+    if (outOfBudget_(ctx)) { stoppedEarly = true; break; }
     const receivedMs = m.getDate().getTime();
     const info = {
       id: m.getId(),
@@ -486,52 +491,19 @@ function processNewEmails_() {
       if (receivedMs > prevLast) props.setProperty('LAST_JOB_EMAIL_MS', String(receivedMs));
     }
 
-    // 3. Same email arriving twice (forwarding setting + inbox rule): handle it once
-    if (info.rfc && processedRfc.has(info.rfc)) {
-      appendLog_(log, info, 'Skipped (duplicate copy)', '', '');
-      lastDoneMs = Math.max(lastDoneMs, receivedMs);
-      continue;
-    }
-
-    if (CONFIG.SKIP_SENDERS.map(s => s.toLowerCase()).indexOf(sender) !== -1) {
-      appendLog_(log, info, 'Skipped (job advert sender)', '', '');
-      if (info.rfc) processedRfc.add(info.rfc);
-      lastDoneMs = Math.max(lastDoneMs, receivedMs);
-      continue;
-    }
-
-    // 4. A job email you forwarded yourself ("Fw:"): the AI reads the original inside it
-    info.manualForward = fromSelf || /^\s*(fw|fwd)\s*:/i.test(info.subject);
-
-    let outcome;
-    try {
-      info.body = getBody_(m);
-      const rows = readApps_(apps);
-      const ai = classifyEmail_(apiKey, info, rows);
-      if (info.manualForward) {
-        const orig = parseIsoDate_(ai && ai.original_date);
-        if (orig && orig.getTime() <= Date.now() + 86400000 && Date.now() - orig.getTime() < 120 * 86400000) info.date = orig;
+    // 3. Several emails forwarded in one go: Outlook attaches them as files, so unpack each one
+    if (fromSelf) {
+      const bundle = unpackAttachedEmails_(m);
+      if (bundle.emails.length || bundle.unreadable) {
+        if (!processBundle_(ctx, info, bundle)) { stoppedEarly = true; break; }
+        lastDoneMs = Math.max(lastDoneMs, receivedMs);
+        continue;
       }
-      outcome = applyResult_(apps, rows, info, ai);
-    } catch (err) {
-      // Retry a failing email up to 3 runs, then park it so it can't block the queue.
-      const failKey = 'FAIL_' + info.id;
-      const fails = Number(props.getProperty(failKey) || 0) + 1;
-      props.setProperty(failKey, String(fails));
-      if (fails < 3) { stoppedEarly = true; throw err; }
-      props.deleteProperty(failKey);
-      outcome = {
-        result: 'FAILED — check manually', row: '', details: String(err).slice(0, 300),
-        discord: '⚠️ Couldn\'t process an email after 3 tries — please check it yourself.\n' +
-          '**' + info.subject + '**\n' + info.link,
-      };
     }
 
-    appendLog_(log, info, outcome.result, outcome.row, outcome.details);
-    if (info.rfc) processedRfc.add(info.rfc);
-    if (outcome.discord) {
-      sendOrQueue_(hook, outcome.discord);
-    }
+    // 4. Everything else: one email (a single "Fw:" included)
+    info.getBody = () => getBody_(m);
+    handleEmail_(ctx, info);
     lastDoneMs = Math.max(lastDoneMs, receivedMs);
   }
 
@@ -539,6 +511,195 @@ function processNewEmails_() {
     // If everything found was handled, move the window to the start of this run.
     props.setProperty('LAST_SCAN_MS', String(batch.length === candidates.length ? startMs : lastDoneMs));
   }
+}
+
+function outOfBudget_(ctx) {
+  return Date.now() - ctx.startMs > CONFIG.RUN_BUDGET_SECONDS * 1000 || ctx.aiCalls >= CONFIG.MAX_AI_CALLS_PER_RUN;
+}
+
+/** Dedupe, skip adverts, ask the AI, update the sheet, log, notify. Throws only for a retryable failure. */
+function handleEmail_(ctx, info) {
+  const sender = extractEmail_(info.from);
+  // Same email arriving twice (forwarding setting + inbox rule, or forwarded again later): handle it once
+  if (info.rfc && ctx.processedRfc.has(info.rfc)) {
+    appendLog_(ctx.log, info, 'Skipped (duplicate copy)', '', '');
+    return;
+  }
+  if (ctx.skip.indexOf(sender) !== -1) {
+    appendLog_(ctx.log, info, 'Skipped (job advert sender)', '', '');
+    if (info.rfc) ctx.processedRfc.add(info.rfc);
+    return;
+  }
+  // A job email you forwarded yourself ("Fw:"): the AI reads the original inside it
+  info.manualForward = ctx.addrs.indexOf(sender) !== -1 || /^\s*(fw|fwd)\s*:/i.test(info.subject);
+
+  let outcome;
+  try {
+    if (info.body == null) info.body = info.getBody();
+    const rows = readApps_(ctx.apps);
+    ctx.aiCalls++;
+    const ai = classifyEmail_(ctx.apiKey, info, rows);
+    if (info.manualForward) {
+      const orig = parseIsoDate_(ai && ai.original_date);
+      if (orig && orig.getTime() <= Date.now() + 86400000 && Date.now() - orig.getTime() < 120 * 86400000) info.date = orig;
+    }
+    outcome = applyResult_(ctx.apps, rows, info, ai);
+  } catch (err) {
+    // Retry a failing email up to 3 runs, then park it so it can't block the queue.
+    const failKey = 'FAIL_' + info.id;
+    const fails = Number(ctx.props.getProperty(failKey) || 0) + 1;
+    ctx.props.setProperty(failKey, String(fails));
+    if (fails < 3) throw err;
+    ctx.props.deleteProperty(failKey);
+    outcome = {
+      result: 'FAILED — check manually', row: '', details: String(err).slice(0, 300),
+      discord: '⚠️ Couldn\'t process an email after 3 tries — please check it yourself.\n' +
+        '**' + info.subject + '**\n' + info.link,
+    };
+  }
+  appendLog_(ctx.log, info, outcome.result, outcome.row, outcome.details);
+  ctx.processed.add(info.id);
+  if (info.rfc) ctx.processedRfc.add(info.rfc);
+  if (outcome.discord) sendOrQueue_(ctx.hook, outcome.discord);
+}
+
+/** Processes each attached email as if it had arrived on its own. Returns false if it ran out of time. */
+function processBundle_(ctx, info, bundle) {
+  const n = bundle.emails.length;
+  for (let i = 0; i < n; i++) {
+    const e = bundle.emails[i];
+    const sub = {
+      id: info.id + '#' + (i + 1),
+      date: e.date && e.date.getTime() <= Date.now() + 86400000 && Date.now() - e.date.getTime() < 365 * 86400000 ? e.date : info.date,
+      received: info.received,
+      from: e.from || '(unknown sender)',
+      subject: e.subject || '(no subject)',
+      rfc: e.rfc,
+      link: info.link,
+      body: e.body,
+    };
+    if (ctx.processed.has(sub.id)) continue;          // done in an earlier run
+    if (outOfBudget_(ctx)) return false;               // finish the rest next run
+    handleEmail_(ctx, sub);
+  }
+  const parts = [n + ' attached email' + (n === 1 ? '' : 's') + ' unpacked'];
+  if (bundle.unreadable) parts.push(bundle.unreadable + ' in Outlook .msg format (not readable)');
+  appendLog_(ctx.log, info, 'Bundle: ' + parts.join(', '), '', 'Each attached email is logged on its own line.');
+  ctx.processed.add(info.id);
+  if (bundle.unreadable) {
+    sendOrQueue_(ctx.hook, '📎 ' + bundle.unreadable + ' attached email' + (bundle.unreadable === 1 ? ' was' : 's were') +
+      ' in Outlook\'s .msg format and couldn\'t be read. Forward ' + (bundle.unreadable === 1 ? 'it' : 'those') +
+      ' one at a time instead.\n' + info.link);
+  }
+  return true;
+}
+
+// ===================== ATTACHED EMAILS (MIME) =====================
+function unpackAttachedEmails_(m) {
+  let raw;
+  try { raw = m.getRawContent(); } catch (e) { return { emails: [], unreadable: 0 }; }
+  if (!/message\/rfc822|\.eml|\.msg|ms-outlook/i.test(raw)) return { emails: [], unreadable: 0 };
+  return findAttachedEmails_(parseMime_(raw));
+}
+
+function parseMime_(raw, depth) {
+  depth = depth || 0;
+  const text = String(raw).replace(/\r\n/g, '\n');
+  const split = text.indexOf('\n\n');
+  const headText = split === -1 ? text : text.slice(0, split);
+  const body = split === -1 ? '' : text.slice(split + 2);
+  const headers = {};
+  headText.replace(/\n[ \t]+/g, ' ').split('\n').forEach(line => {
+    const i = line.indexOf(':');
+    if (i > 0) { const k = line.slice(0, i).trim().toLowerCase(); if (!(k in headers)) headers[k] = line.slice(i + 1).trim(); }
+  });
+  const node = { headers, ctype: (headers['content-type'] || 'text/plain').split(';')[0].trim().toLowerCase(), body, parts: [] };
+  const bm = (headers['content-type'] || '').match(/boundary\s*=\s*"?([^";]+)"?/i);
+  if (node.ctype.indexOf('multipart/') === 0 && bm && depth < 12) {
+    const esc = bm[1].trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp('(?:^|\\n)--' + esc + '(--)?[ \\t]*(?=\\n|$)', 'g');
+    const marks = [];
+    let x;
+    while ((x = re.exec(body))) marks.push({ start: x.index, end: re.lastIndex, close: !!x[1] });
+    for (let i = 0; i < marks.length; i++) {
+      if (marks[i].close) break;
+      const end = i + 1 < marks.length ? marks[i + 1].start : body.length;
+      node.parts.push(parseMime_(body.slice(marks[i].end).slice(0, end - marks[i].end).replace(/^\n/, ''), depth + 1));
+    }
+  }
+  return node;
+}
+
+function findAttachedEmails_(root) {
+  const out = { emails: [], unreadable: 0 };
+  (function walk(n, depth) {
+    if (depth > 0) {
+      const meta = (n.headers['content-disposition'] || '') + ';' + (n.headers['content-type'] || '');
+      const name = ((meta.match(/name\*?\s*=\s*"?([^";]+)"?/i) || [])[1] || '').trim();
+      if (n.ctype === 'message/rfc822' || /\.eml$/i.test(name)) {
+        if (out.emails.length < 50) out.emails.push(readEmbedded_(parseMime_(decodePart_(n))));
+        return;
+      }
+      if (n.ctype === 'application/vnd.ms-outlook' || /\.msg$/i.test(name)) { out.unreadable++; return; }
+    }
+    n.parts.forEach(p => walk(p, depth + 1));
+  })(root, 0);
+  return out;
+}
+
+function readEmbedded_(e) {
+  const h = e.headers;
+  const d = h.date ? new Date(h.date) : null;
+  return {
+    from: decodeWords_(h.from || ''),
+    subject: decodeWords_(h.subject || ''),
+    rfc: String(h['message-id'] || '').trim().slice(0, 250),
+    date: d && !isNaN(d.getTime()) ? d : null,
+    body: cleanBody_(textOf_(e)),
+  };
+}
+
+function textOf_(n) {
+  let plain = '', html = '';
+  (function walk(x) {
+    if (x.parts.length) { x.parts.forEach(walk); return; }
+    if (/attachment/i.test(x.headers['content-disposition'] || '')) return;
+    if (x.ctype === 'text/plain' && !plain) plain = decodePart_(x);
+    else if (x.ctype === 'text/html' && !html) html = decodePart_(x);
+  })(n);
+  return plain.trim() ? plain : htmlToText_(html);
+}
+
+function decodePart_(n) {
+  const enc = String(n.headers['content-transfer-encoding'] || '').trim().toLowerCase();
+  const cs = ((n.headers['content-type'] || '').match(/charset\s*=\s*"?([^";\s]+)/i) || [])[1] || 'UTF-8';
+  if (enc === 'base64') return bytesToString_(Utilities.base64Decode(n.body.replace(/[^A-Za-z0-9+/=]/g, '')), cs);
+  if (enc === 'quoted-printable') return bytesToString_(qpToBytes_(n.body), cs);
+  return n.body;
+}
+
+function bytesToString_(bytes, cs) {
+  try { return Utilities.newBlob(bytes).getDataAsString(cs); } catch (e) { return Utilities.newBlob(bytes).getDataAsString(); }
+}
+
+function qpToBytes_(s) {
+  s = String(s).replace(/=\n/g, '');
+  const out = [];
+  for (let i = 0; i < s.length; i++) {
+    const hex = s.substr(i + 1, 2);
+    if (s[i] === '=' && /^[0-9A-Fa-f]{2}$/.test(hex)) { out.push(parseInt(hex, 16)); i += 2; }
+    else if (s.charCodeAt(i) < 128) out.push(s.charCodeAt(i));
+    else Utilities.newBlob(s[i]).getBytes().forEach(b => out.push(b));
+  }
+  return out.map(b => (b > 127 ? b - 256 : b));   // Apps Script byte arrays are signed
+}
+
+function decodeWords_(s) {
+  return String(s).replace(/\?=\s+=\?/g, '?==?').replace(/=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g, (all, cs, enc, txt) => {
+    try {
+      return bytesToString_(enc.toUpperCase() === 'B' ? Utilities.base64Decode(txt) : qpToBytes_(txt.replace(/_/g, ' ')), cs);
+    } catch (e) { return all; }
+  }).replace(/\s+/g, ' ').trim();
 }
 
 function classifyEmail_(apiKey, info, rows) {
@@ -1028,7 +1189,11 @@ function isForJobInbox_(m, addrs) {
 function getBody_(m) {
   let body = m.getPlainBody();
   if (!body || !body.trim()) body = htmlToText_(m.getBody());
-  body = body.replace(/\n{3,}/g, '\n\n').trim();
+  return cleanBody_(body);
+}
+
+function cleanBody_(body) {
+  body = String(body || '').replace(/\n{3,}/g, '\n\n').trim();
   return body.length > CONFIG.MAX_BODY_CHARS ? body.slice(0, CONFIG.MAX_BODY_CHARS) + '\n[...cut]' : body;
 }
 

@@ -58,7 +58,7 @@ I apply to a lot of first-line IT roles, and keeping track of who replied, who r
 | **Runs on** | Google Apps Script: serverless, nothing to host |
 | **Triggers** | Email check every 10 min · reminders daily at 10:00 · sheet edits · forwarding test every 3 h |
 | **AI model** | GPT-5.4 mini, structured JSON output |
-| **Code** | ~1,200 lines of JavaScript in [`src/Code.gs`](src/Code.gs), 54 functions, plus a 30-line [`src/canary-sender.gs`](src/canary-sender.gs) |
+| **Code** | ~1,400 lines of JavaScript in [`src/Code.gs`](src/Code.gs), 68 functions, plus a 30-line [`src/canary-sender.gs`](src/canary-sender.gs) |
 | **Running cost** | £0 hosting · AI under 1p per email (a $5 top-up lasts weeks to months) |
 | **Outputs** | Applications tab · Dashboard tab · Log tab (audit trail) · Discord alerts |
 
@@ -212,7 +212,7 @@ The weakest link isn't the code, it's Outlook forwarding: Microsoft periodically
 | **Quiet hours** | Alerts only go out between **09:30 and midnight**. A break overnight is reported at 09:30; a blip that fixes itself overnight isn't reported at all. |
 | **Recovery** | Once mail flows again → "✅ Forwarding is back on". |
 | **Fallback** | If the canary isn't set up, it falls back to warning after 24 hours with no job email. |
-| **Catch-up** | Emails missed while forwarding was off can be forwarded by hand from Outlook. The script recognises a manual "Fw:", has the AI read the original message inside it, and uses the original date as the application date. |
+| **Catch-up** | Missed emails can be forwarded from Outlook one by one *or all at once*: select them all, press Forward, send. Outlook attaches them as `.eml` files, and a small MIME parser unpacks each one (headers, base64, quoted-printable, HTML) and processes it as if it had arrived on its own, with its original date. Anything already tracked is skipped by Message-ID or matched to its existing row, so over-selecting is harmless. A single "Fw:" works too: the AI reads the original quoted inside it. |
 
 ---
 
