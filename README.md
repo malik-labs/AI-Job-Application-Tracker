@@ -29,7 +29,7 @@ I apply to a lot of first-line IT roles, and keeping track of who replied, who r
 1. **Listen and update (every 10 minutes):** Gmail is searched for new mail sent to my job inbox. Each new email is de-duplicated, sent to **GPT-5.4 mini**, and returned as strict JSON (company, role, location, status, deadline, confidence). The script then **validates** that answer before anything touches the sheet.
 2. **Notify (instant):** every row the script creates or changes is posted to a Discord channel, with a link straight to the email.
 3. **Remind (daily at 10:00):** rows that still need action get a reminder **7, 4 and 1 days** before the deadline and on the day itself, and never twice for the same threshold.
-4. **Safety nets (always on):** failures alert me, a stuck email gets quarantined after 3 tries instead of blocking the queue, and if no mail arrives for 7 days I'm warned that forwarding may have switched itself off.
+4. **Safety nets (always on):** failures alert me, a stuck email gets quarantined after 3 tries instead of blocking the queue, and a **forwarding watchdog** checks that the email pipeline itself is alive (see [Forwarding Watchdog](#forwarding-watchdog)).
 
 <h2>Skills Demonstrated</h2>
 
@@ -56,9 +56,9 @@ I apply to a lot of first-line IT roles, and keeping track of who replied, who r
 | | |
 |---|---|
 | **Runs on** | Google Apps Script: serverless, nothing to host |
-| **Triggers** | Email check every 10 min · reminders daily at 10:00 · sheet edits |
+| **Triggers** | Email check every 10 min · reminders daily at 10:00 · sheet edits · forwarding test every 3 h |
 | **AI model** | GPT-5.4 mini, structured JSON output |
-| **Code** | ~1,100 lines of JavaScript in [`src/Code.gs`](src/Code.gs), 48 functions |
+| **Code** | ~1,200 lines of JavaScript in [`src/Code.gs`](src/Code.gs), 54 functions, plus a 30-line [`src/canary-sender.gs`](src/canary-sender.gs) |
 | **Running cost** | £0 hosting · AI under 1p per email (a $5 top-up lasts weeks to months) |
 | **Outputs** | Applications tab · Dashboard tab · Log tab (audit trail) · Discord alerts |
 
@@ -126,6 +126,7 @@ The full setup takes about 25 minutes. I've only included screenshots for the st
 5. [Store the keys as Script Properties](#step-5-store-the-keys-as-script-properties)
 6. [Run setup](#step-6-run-setup)
 7. [Apply the design and test](#step-7-apply-the-design-and-test)
+8. [Turn on the forwarding watchdog](#step-8-turn-on-the-forwarding-watchdog)
 
 ### Step 1: Forward the job inbox to Gmail
 
@@ -141,7 +142,9 @@ In Outlook go to Settings › Email › **Forwarding and IMAP (1)** and switch o
 <img src="images/setup/S02-outlook-forwarding-on.png" alt="Forwarding enabled with the Gmail address entered and Keep a copy ticked"/>
 </p>
 
-Enter the Gmail address and tick **Keep a copy of forwarded messages** so the original stays in Outlook. I used account-wide forwarding rather than an inbox rule, because Outlook rules can disable themselves. Forwarding only applies to emails that arrive *after* it's saved.
+Enter the Gmail address and tick **Keep a copy of forwarded messages** so the original stays in Outlook. Forwarding only applies to emails that arrive *after* it's saved.
+
+**Add a second route.** Outlook pauses forwarding from time to time until you sign in and verify again. As a backup, also create an inbox rule (Settings › Mail › Rules › **Add new rule**: condition *Apply to all messages*, action **Redirect to** your Gmail address). If both routes deliver the same email, the script spots the matching Message-ID and processes it once. Add your Gmail address to **Junk email › Safe senders** too, so nothing gets filtered on the way.
 
 ### Step 2: Create a Discord webhook
 
@@ -191,6 +194,26 @@ Pick **`setup` (1)**, click **Run (2)** and allow the permissions prompt (Google
 
 Select **`styleTracker`** in the same picker and click Run to build the Dashboard and apply the theme. Then apply for a job (or wait for a real reply). Within 10 minutes a row appears and Discord announces it. The first run also imports the last 30 days of emails.
 
+### Step 8: Turn on the forwarding watchdog
+
+Sign in to a **different** Google account (not the tracker's Gmail), create a new Apps Script project at script.google.com, paste in [`src/canary-sender.gs`](src/canary-sender.gs), set `JOB_INBOX` to your job address, then run **`setupCanary`** once. It has to be a separate account because Gmail quietly drops emails that leave an account and come back to it. See [Forwarding Watchdog](#forwarding-watchdog) for what happens next.
+
+---
+
+<h2>Forwarding Watchdog</h2>
+
+The weakest link isn't the code, it's Outlook forwarding: Microsoft periodically pauses it until the account is re-verified, and nothing tells you. The tracker can't fix that, but it can notice within hours instead of days.
+
+| Layer | What it does |
+|---|---|
+| **Two routes** | Account forwarding + a "Redirect to" inbox rule. Copies are matched by RFC Message-ID, so one email never becomes two rows or two alerts. |
+| **Canary email** | A tiny script in a second Google account emails the job inbox every 3 hours with a `[JT-CANARY]` subject. The tracker records it and bins it without spending an AI call. |
+| **Down alert** | No forwarded email for 3 h 15 min (3 h + a grace period) → Discord alert with the fix steps, repeated every 6 hours while it stays off. |
+| **Quiet hours** | Alerts only go out between **09:30 and midnight**. A break overnight is reported at 09:30; a blip that fixes itself overnight isn't reported at all. |
+| **Recovery** | Once mail flows again → "✅ Forwarding is back on". |
+| **Fallback** | If the canary isn't set up, it falls back to warning after 24 hours with no job email. |
+| **Catch-up** | Emails missed while forwarding was off can be forwarded by hand from Outlook. The script recognises a manual "Fw:", has the AI read the original message inside it, and uses the original date as the application date. |
+
 ---
 
 <h2>Configuration</h2>
@@ -205,7 +228,10 @@ Everything adjustable is in the `CONFIG` block at the top of [`src/Code.gs`](src
 | `REMINDER_HOUR` | `10` | Hour for daily deadline reminders |
 | `REMINDER_DAYS` | `[7, 4, 1, 0]` | Days-before-deadline to remind |
 | `BACKFILL_DAYS` | `30` | How far back the first run looks |
-| `FORWARDING_ALARM_DAYS` | `7` | Warn if no job email arrives for this long |
+| `CANARY_EVERY_HOURS` | `3` | How often the test email is expected (match `canary-sender.gs`) |
+| `ALERT_FROM` / `ALERT_UNTIL` | `09:30` / `24:00` | Quiet-hours window for forwarding alerts |
+| `ALERT_REPEAT_HOURS` | `6` | Reminder interval while forwarding stays off |
+| `SILENCE_WARNING_HOURS` | `24` | Fallback warning when no canary is set up |
 | `SKIP_SENDERS` | LinkedIn job alerts | Advert-only senders skipped without using AI |
 
 The **Job Tracker** menu in the sheet has *Check emails now*, *Send reminders now*, *Test connections*, *Apply design & refresh dashboard* and *Tidy rows*.

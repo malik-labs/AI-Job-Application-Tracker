@@ -32,7 +32,15 @@ const CONFIG = {
   REMINDER_DAYS: [7, 4, 1, 0],     // days-before-deadline to remind you
   BACKFILL_DAYS: 30,               // first run imports the last 30 days of emails
   MAX_EMAILS_PER_RUN: 20,
-  FORWARDING_ALARM_DAYS: 7,        // warn if no job email arrives for this long
+  // Forwarding watchdog. canary-sender.gs runs in a SECOND Google account and emails your
+  // job inbox every few hours; if a test stops arriving, Outlook forwarding has paused.
+  CANARY_TAG: '[JT-CANARY]',
+  CANARY_EVERY_HOURS: 3,           // must match canary-sender.gs
+  CANARY_GRACE_MINUTES: 75,        // allowed delay before a missing test counts as a failure
+  ALERT_FROM: '09:30',             // forwarding alerts are only sent between these times;
+  ALERT_UNTIL: '24:00',            // anything overnight is reported at 09:30
+  ALERT_REPEAT_HOURS: 6,           // reminder while forwarding stays off
+  SILENCE_WARNING_HOURS: 24,       // fallback check if the test sender isn't set up yet
 
   // Senders that only ever send job ADVERTS (never updates on your applications).
   // These are skipped without using the AI. Add more if you get lots of alerts.
@@ -53,7 +61,7 @@ const COL = { COMPANY: 1, ROLE: 2, LOCATION: 3, APPLIED: 4, STATUS: 5, DEADLINE:
 const HEADERS_V1 = ['COMPANY', 'ROLE', 'DATE APPLIED', 'STATUS', 'ACTION DEADLINE',
   'NEEDS REVIEW', 'LAST UPDATE', 'LAST EMAIL', 'EMAIL LINK', 'NOTES', 'REMINDERS SENT'];
 const WORK_MODES = ['Remote', 'Hybrid', 'On-site'];
-const LOG_HEADERS = ['LOGGED AT', 'EMAIL DATE', 'FROM', 'SUBJECT', 'MESSAGE ID', 'RESULT', 'ROW', 'DETAILS'];
+const LOG_HEADERS = ['LOGGED AT', 'EMAIL DATE', 'FROM', 'SUBJECT', 'MESSAGE ID', 'RESULT', 'ROW', 'DETAILS', 'EMAIL ID (RFC)'];
 
 const STATUSES = ['TO APPLY', 'APPLIED', 'ASSESSMENT', 'ASSESSMENT DONE', 'INTERVIEW',
   'INTERVIEW DONE', 'OFFER', 'REJECTED', 'WITHDRAWN', 'UNKNOWN'];
@@ -251,7 +259,7 @@ function styleLog_(log) {
   log.getBandings().forEach(b => b.remove());
   log.getRange(2, 1, n, cols).applyRowBanding(SpreadsheetApp.BandingTheme.LIGHT_GREY, false, false)
     .setFirstRowColor('#ffffff').setSecondRowColor(THEME.STRIPE);
-  [150, 150, 220, 300, 140, 230, 60, 400].forEach((w, i) => log.setColumnWidth(i + 1, w));
+  [150, 150, 220, 300, 140, 230, 60, 400, 220].forEach((w, i) => log.setColumnWidth(i + 1, w));
   log.getRange(2, 1, n, 2).setNumberFormat('dd/mm/yyyy hh:mm');
 }
 
@@ -406,6 +414,10 @@ function processNewEmails_() {
   const log = ss.getSheetByName(SHEET_LOG);
   if (!apps || !log) throw new Error('Run setup first.');
   ensureSchema_(apps);
+  if (String(log.getRange(1, LOG_HEADERS.length).getValue()) !== LOG_HEADERS[LOG_HEADERS.length - 1]) {
+    log.getRange(1, 1, 1, LOG_HEADERS.length).setValues([LOG_HEADERS]);
+  }
+  checkForwarding_(hook);
 
   const startMs = Date.now();
   const lastScan = Number(props.getProperty('LAST_SCAN_MS')) || (startMs - CONFIG.BACKFILL_DAYS * 86400000);
@@ -413,9 +425,13 @@ function processNewEmails_() {
 
   // Already-handled message IDs (from the Log tab)
   const processed = new Set();
+  const processedRfc = new Set();
   if (log.getLastRow() > 1) {
     log.getRange(2, 5, log.getLastRow() - 1, 1).getValues().forEach(r => { if (r[0]) processed.add(String(r[0])); });
+    log.getRange(2, LOG_HEADERS.length, log.getLastRow() - 1, 1).getValues()
+      .forEach(r => { if (r[0]) processedRfc.add(String(r[0])); });
   }
+  readCanaryIds_().forEach(id => processed.add(id));
 
   // Search Gmail (including Spam) for mail sent to the job address(es)
   const addrs = CONFIG.JOB_EMAILS.map(a => a.toLowerCase());
@@ -442,31 +458,60 @@ function processNewEmails_() {
   let stoppedEarly = false;
 
   for (const m of batch) {
+    const receivedMs = m.getDate().getTime();
     const info = {
       id: m.getId(),
       date: m.getDate(),
+      received: m.getDate(),
       from: m.getFrom(),
       subject: m.getSubject() || '(no subject)',
+      rfc: safeHeader_(m, 'Message-ID'),
       link: 'https://mail.google.com/mail/?authuser=' + encodeURIComponent(Session.getEffectiveUser().getEmail()) +
         '#all/' + m.getThread().getId(),
     };
-
-    // Any email to the job inbox proves forwarding is working
-    const prevLast = Number(props.getProperty('LAST_JOB_EMAIL_MS')) || 0;
-    if (info.date.getTime() > prevLast) props.setProperty('LAST_JOB_EMAIL_MS', String(info.date.getTime()));
-
     const sender = extractEmail_(info.from);
-    if (CONFIG.SKIP_SENDERS.map(s => s.toLowerCase()).indexOf(sender) !== -1) {
-      appendLog_(log, info, 'Skipped (job advert sender)', '', '');
-      lastDoneMs = Math.max(lastDoneMs, info.date.getTime());
+    const fromSelf = addrs.indexOf(sender) !== -1;
+
+    // 1. Forwarding test email: record it, bin it, never send it to the AI
+    if (isCanary_(info)) {
+      recordCanary_(m, receivedMs);
+      lastDoneMs = Math.max(lastDoneMs, receivedMs);
       continue;
     }
+
+    // 2. Real mail that arrived through forwarding proves forwarding works.
+    //    (Emails you forward by hand don't count: they were sent directly.)
+    if (!fromSelf) {
+      const prevLast = Number(props.getProperty('LAST_JOB_EMAIL_MS')) || 0;
+      if (receivedMs > prevLast) props.setProperty('LAST_JOB_EMAIL_MS', String(receivedMs));
+    }
+
+    // 3. Same email arriving twice (forwarding setting + inbox rule): handle it once
+    if (info.rfc && processedRfc.has(info.rfc)) {
+      appendLog_(log, info, 'Skipped (duplicate copy)', '', '');
+      lastDoneMs = Math.max(lastDoneMs, receivedMs);
+      continue;
+    }
+
+    if (CONFIG.SKIP_SENDERS.map(s => s.toLowerCase()).indexOf(sender) !== -1) {
+      appendLog_(log, info, 'Skipped (job advert sender)', '', '');
+      if (info.rfc) processedRfc.add(info.rfc);
+      lastDoneMs = Math.max(lastDoneMs, receivedMs);
+      continue;
+    }
+
+    // 4. A job email you forwarded yourself ("Fw:"): the AI reads the original inside it
+    info.manualForward = fromSelf || /^\s*(fw|fwd)\s*:/i.test(info.subject);
 
     let outcome;
     try {
       info.body = getBody_(m);
       const rows = readApps_(apps);
       const ai = classifyEmail_(apiKey, info, rows);
+      if (info.manualForward) {
+        const orig = parseIsoDate_(ai && ai.original_date);
+        if (orig && orig.getTime() <= Date.now() + 86400000 && Date.now() - orig.getTime() < 120 * 86400000) info.date = orig;
+      }
       outcome = applyResult_(apps, rows, info, ai);
     } catch (err) {
       // Retry a failing email up to 3 runs, then park it so it can't block the queue.
@@ -483,10 +528,11 @@ function processNewEmails_() {
     }
 
     appendLog_(log, info, outcome.result, outcome.row, outcome.details);
+    if (info.rfc) processedRfc.add(info.rfc);
     if (outcome.discord) {
       sendOrQueue_(hook, outcome.discord);
     }
-    lastDoneMs = Math.max(lastDoneMs, info.date.getTime());
+    lastDoneMs = Math.max(lastDoneMs, receivedMs);
   }
 
   if (!stoppedEarly) {
@@ -506,6 +552,7 @@ function classifyEmail_(apiKey, info, rows) {
     '{"is_application_update": boolean, "company": string|null, "role": string|null,',
     ' "location": string|null, "work_mode": "Remote"|"Hybrid"|"On-site"|null, "status": string|null,',
     ' "matched_row": integer|null, "deadline": "YYYY-MM-DD"|null, "deadline_type": "explicit"|"calculated"|null,',
+    ' "original_date": "YYYY-MM-DD"|null,',
     ' "confidence": "high"|"low", "summary": string}',
     '',
     'RULES',
@@ -534,6 +581,10 @@ function classifyEmail_(apiKey, info, rows) {
     '  "within 3 days" using the email date. null if none. Never invent a date.',
     '- confidence = "high" only if the employer and the status are both clearly stated. Otherwise "low".',
     '- summary = what happened, in 15 words or fewer, plain English.',
+    '- If the email is marked FORWARDED BY CANDIDATE, the candidate forwarded it from their own job inbox.',
+    '  Ignore the forwarding wrapper and judge the ORIGINAL message quoted inside it: its original sender,',
+    '  date and content. If no genuine original message from an employer, recruiter or job site is quoted,',
+    '  set is_application_update to false. original_date = the original message\'s date, else null.',
   ].join('\n');
 
   const user = [
@@ -544,6 +595,7 @@ function classifyEmail_(apiKey, info, rows) {
     'Received: ' + Utilities.formatDate(info.date, CONFIG.TIMEZONE, 'EEE dd MMM yyyy HH:mm'),
     'From: ' + info.from,
     'Subject: ' + info.subject,
+    info.manualForward ? 'Note: FORWARDED BY CANDIDATE from their job inbox.' : '',
     'Body:',
     info.body,
   ].join('\n');
@@ -725,7 +777,6 @@ function sendDeadlineReminders_() {
     apps.getRange(r.row, COL.REMINDED).setValue(plan.newSent);
   });
 
-  checkForwardingAlive_(hook);
 }
 
 /** Decides whether to remind today. Pure function (no Google services) so it can be tested. */
@@ -742,13 +793,95 @@ function reminderPlan_(days, remindedText) {
   return { key: String(Math.min.apply(null, due)), newSent: Array.from(all).join(',') };
 }
 
-function checkForwardingAlive_(hook) {
-  const props = PropertiesService.getScriptProperties();
-  const last = Number(props.getProperty('LAST_JOB_EMAIL_MS')) || Number(props.getProperty('SETUP_MS')) || Date.now();
-  const days = Math.floor((Date.now() - last) / 86400000);
-  if (days >= CONFIG.FORWARDING_ALARM_DAYS) {
-    sendOrQueue_(hook, '⚠️ No emails have been forwarded from ' + CONFIG.JOB_EMAILS.join(', ') + ' for ' + days +
-      ' days. Check Outlook → Settings → Mail → Forwarding is still on (and check your Hotmail Junk folder).');
+// ===================== FORWARDING WATCHDOG =====================
+function isCanary_(info) {
+  return String(info.subject).indexOf(CONFIG.CANARY_TAG) !== -1;
+}
+
+function recordCanary_(m, receivedMs) {
+  const p = PropertiesService.getScriptProperties();
+  if (receivedMs > (Number(p.getProperty('CANARY_LAST_MS')) || 0)) p.setProperty('CANARY_LAST_MS', String(receivedMs));
+  p.setProperty('CANARY_SEEN', '1');
+  const ids = readCanaryIds_();
+  ids.push(m.getId());
+  p.setProperty('CANARY_IDS', JSON.stringify(ids.slice(-60)));
+  try { m.moveToTrash(); } catch (e) { /* keeping it is harmless */ }
+}
+
+function readCanaryIds_() {
+  try { return JSON.parse(PropertiesService.getScriptProperties().getProperty('CANARY_IDS') || '[]'); }
+  catch (e) { return []; }
+}
+
+/** True between ALERT_FROM and ALERT_UNTIL (London time). */
+function inAlertWindow_(d) {
+  const mins = s => { const t = String(s).split(':').map(Number); return t[0] * 60 + (t[1] || 0); };
+  const hm = Utilities.formatDate(d, CONFIG.TIMEZONE, 'HH:mm');
+  const now = mins(hm), from = mins(CONFIG.ALERT_FROM), until = mins(CONFIG.ALERT_UNTIL);
+  return from <= until ? (now >= from && now < until) : (now >= from || now < until);
+}
+
+/**
+ * Decides what to do this run. Pure (no Google services) so it can be tested.
+ * s = { down, state, inWindow, now, lastSign, episode, alertedEpisode, lastAlert, pendingRecovery, repeatMs }
+ */
+function forwardingPlan_(s) {
+  const out = { state: s.state, episode: s.episode, alertedEpisode: s.alertedEpisode,
+    lastAlert: s.lastAlert, pendingRecovery: s.pendingRecovery, send: null };
+  if (s.down) {
+    if (s.state !== 'down') { out.state = 'down'; out.episode = s.lastSign; }
+    out.pendingRecovery = false;
+    const firstForEpisode = out.alertedEpisode !== out.episode;
+    if (s.inWindow && (firstForEpisode || s.now - s.lastAlert >= s.repeatMs)) {
+      out.send = 'down'; out.alertedEpisode = out.episode; out.lastAlert = s.now;
+    }
+  } else {
+    if (s.state === 'down') {
+      out.state = 'ok';
+      out.pendingRecovery = out.alertedEpisode === s.episode;   // only announce if we warned about it
+    }
+    if (out.pendingRecovery && s.inWindow) { out.send = 'recovered'; out.pendingRecovery = false; }
+  }
+  return out;
+}
+
+function checkForwarding_(hook) {
+  const p = PropertiesService.getScriptProperties();
+  const now = Date.now();
+  const seen = p.getProperty('CANARY_SEEN') === '1';
+  const lastCanary = Number(p.getProperty('CANARY_LAST_MS')) || 0;
+  const lastJob = Number(p.getProperty('LAST_JOB_EMAIL_MS')) || Number(p.getProperty('SETUP_MS')) || now;
+  // Any forwarded email counts as proof of life, the test email or a real one
+  const lastSign = seen ? Math.max(lastCanary, lastJob) : lastJob;
+  const limit = seen ? (CONFIG.CANARY_EVERY_HOURS * 60 + CONFIG.CANARY_GRACE_MINUTES) * 60000
+                     : CONFIG.SILENCE_WARNING_HOURS * 3600000;
+  const plan = forwardingPlan_({
+    down: now - lastSign > limit,
+    state: p.getProperty('FWD_STATE') || 'ok',
+    inWindow: inAlertWindow_(new Date(now)),
+    now: now, lastSign: lastSign,
+    episode: Number(p.getProperty('FWD_EPISODE')) || 0,
+    alertedEpisode: Number(p.getProperty('FWD_ALERTED_EPISODE')) || 0,
+    lastAlert: Number(p.getProperty('FWD_LAST_ALERT_MS')) || 0,
+    pendingRecovery: p.getProperty('FWD_RECOVERY_PENDING') === '1',
+    repeatMs: CONFIG.ALERT_REPEAT_HOURS * 3600000,
+  });
+  p.setProperties({
+    FWD_STATE: plan.state, FWD_EPISODE: String(plan.episode || 0),
+    FWD_ALERTED_EPISODE: String(plan.alertedEpisode || 0), FWD_LAST_ALERT_MS: String(plan.lastAlert || 0),
+    FWD_RECOVERY_PENDING: plan.pendingRecovery ? '1' : '0',
+  });
+  const t = ms => Utilities.formatDate(new Date(ms), CONFIG.TIMEZONE, 'EEE d MMM, HH:mm');
+  const gmail = Session.getEffectiveUser().getEmail();
+  if (plan.send === 'down') {
+    sendOrQueue_(hook, '⚠️ **Outlook forwarding looks OFF**\n' +
+      (seen ? 'No forwarded email (not even the test email) has arrived since **' + t(lastSign) + '**.'
+            : 'No job emails have arrived for over ' + CONFIG.SILENCE_WARNING_HOURS + ' hours (since **' + t(lastSign) + '**).') +
+      '\n1. Outlook → Settings → Mail → Forwarding and IMAP → **Sign in** and verify' +
+      '\n2. Turn **Enable forwarding** on → **Save**' +
+      '\n3. Forward any job emails you received since then to ' + gmail + ' yourself.');
+  } else if (plan.send === 'recovered') {
+    sendOrQueue_(hook, '✅ **Forwarding is back on.** Emails are arriving again (latest: ' + t(lastSign) + ').');
   }
 }
 
@@ -878,7 +1011,8 @@ function readApps_(sheet) {
 }
 
 function appendLog_(log, info, result, row, details) {
-  log.appendRow([new Date(), info.date, info.from, info.subject, info.id, result, row, details || '']);
+  log.appendRow([new Date(), info.received || info.date, info.from, info.subject, info.id, result, row,
+    details || '', info.rfc || '']);
 }
 
 function getOrCreateSheet_(ss, name) {
@@ -906,6 +1040,10 @@ function htmlToText_(html) {
     .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
     .replace(/&#39;|&apos;/g, "'").replace(/&quot;/g, '"')
     .replace(/[ \t]+/g, ' ');
+}
+
+function safeHeader_(m, name) {
+  try { return String(m.getHeader(name) || '').trim().slice(0, 250); } catch (e) { return ''; }
 }
 
 function extractEmail_(from) {
