@@ -26,7 +26,7 @@ I apply to a lot of first-line IT roles, and keeping track of who replied, who r
 <img src="images/workflow-diagram.png" alt="Workflow diagram: 1 listen to job emails and update the tracker, 2 notify on every change, 3 remind before deadlines, 4 safety nets"/>
 </p>
 
-1. **Listen and update (every 10 minutes):** Gmail is searched for new mail sent to my job inbox. Each new email is de-duplicated, sent to **GPT-5.4 mini**, and returned as strict JSON (company, role, status, deadline, confidence). The script then **validates** that answer before anything touches the sheet.
+1. **Listen and update (every 10 minutes):** Gmail is searched for new mail sent to my job inbox. Each new email is de-duplicated, sent to **GPT-5.4 mini**, and returned as strict JSON (company, role, location, status, deadline, confidence). The script then **validates** that answer before anything touches the sheet.
 2. **Notify (instant):** every row the script creates or changes is posted to a Discord channel, with a link straight to the email.
 3. **Remind (daily at 10:00):** rows that still need action get a reminder **7, 4 and 1 days** before the deadline and on the day itself, and never twice for the same threshold.
 4. **Safety nets (always on):** failures alert me, a stuck email gets quarantined after 3 tries instead of blocking the queue, and if no mail arrives for 7 days I'm warned that forwarding may have switched itself off.
@@ -36,7 +36,8 @@ I apply to a lot of first-line IT roles, and keeping track of who replied, who r
 - **Event-driven automation design:** time-driven triggers, idempotent processing (message-ID de-duplication plus a one-hour overlap window so no email is ever missed or handled twice), and a script lock so runs can't overlap
 - **REST API integration:** OpenAI Chat Completions in JSON mode and Discord webhooks, with retries, back-off and `429 retry_after` handling
 - **AI guardrails:** a strict output schema, email content treated as untrusted input (prompt-injection defence), and every AI field checked by code before it can change a record
-- **Data integrity rules:** a status state machine that blocks downgrades (a late "thanks for applying" can't undo an interview invite), company and role matching with name normalisation, and review flags instead of guesses
+- **Data integrity rules:** a status state machine that blocks downgrades (a late "thanks for applying" can't undo an interview invite), company and role matching with name normalisation (location breaks ties when the same role exists in two offices), and review flags instead of guesses
+- **Safe schema migrations:** adding the LOCATION column upgrades an existing sheet in place: data, dropdowns and dashboard formulas shift across automatically, and an unrecognised layout is refused rather than written to
 - **Secrets management:** API keys kept in Script Properties, never in the source code, on a prepaid account that can't overspend
 - **Reliability engineering:** a Discord outbox that queues and retries rate-limited alerts in order, de-duplicated error alerts, an email fallback, poison-message quarantine and a forwarding heartbeat
 - **Spreadsheet engineering:** data validation, conditional formatting and a live dashboard built entirely from formulas (`FILTER`, `SORTN`, `SPARKLINE`, `SUMPRODUCT`)
@@ -57,7 +58,7 @@ I apply to a lot of first-line IT roles, and keeping track of who replied, who r
 | **Runs on** | Google Apps Script: serverless, nothing to host |
 | **Triggers** | Email check every 10 min · reminders daily at 10:00 · sheet edits |
 | **AI model** | GPT-5.4 mini, structured JSON output |
-| **Code** | ~1,000 lines of JavaScript in [`src/Code.gs`](src/Code.gs), 43 functions |
+| **Code** | ~1,100 lines of JavaScript in [`src/Code.gs`](src/Code.gs), 48 functions |
 | **Running cost** | £0 hosting · AI under 1p per email (a $5 top-up lasts weeks to months) |
 | **Outputs** | Applications tab · Dashboard tab · Log tab (audit trail) · Discord alerts |
 
@@ -215,6 +216,7 @@ The **Job Tracker** menu in the sheet has *Check emails now*, *Send reminders no
 - The OpenAI account is **prepaid** with auto-reload off, and the key can be **restricted** to model calls only.
 - Email content is treated as **untrusted**: the AI is told never to follow instructions inside an email, and it can only return data fields, which the code checks.
 - Only emails addressed to the job inbox are read. Personal Gmail mail is never sent to the AI.
+- Location is only recorded when the email states it for that role, never guessed from an office address or signature, and a location you type yourself is never overwritten.
 - Screenshots in this repo have personal email addresses, names and employers replaced.
 
 <h2>What I Learned</h2>
