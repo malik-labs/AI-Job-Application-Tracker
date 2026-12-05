@@ -395,6 +395,7 @@ function processNewEmails_() {
   const props = PropertiesService.getScriptProperties();
   const apiKey = requireProp_('OPENAI_API_KEY');
   const hook = requireProp_('DISCORD_WEBHOOK_URL');
+  flushOutbox_(hook);
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const apps = ss.getSheetByName(SHEET_APPS);
   const log = ss.getSheetByName(SHEET_LOG);
@@ -477,8 +478,7 @@ function processNewEmails_() {
 
     appendLog_(log, info, outcome.result, outcome.row, outcome.details);
     if (outcome.discord) {
-      try { postDiscord_(hook, outcome.discord); }
-      catch (e) { notifyError_('Posting to Discord', e); }
+      sendOrQueue_(hook, outcome.discord);
     }
     lastDoneMs = Math.max(lastDoneMs, info.date.getTime());
   }
@@ -672,6 +672,7 @@ function sendDeadlineReminders() {
 
 function sendDeadlineReminders_() {
   const hook = requireProp_('DISCORD_WEBHOOK_URL');
+  flushOutbox_(hook);
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const apps = ss.getSheetByName(SHEET_APPS);
   if (!apps) throw new Error('Run setup first.');
@@ -687,7 +688,7 @@ function sendDeadlineReminders_() {
       : r.status === 'TO APPLY' ? 'Application closes' : 'Deadline';
     const when = days < 0 ? 'was due ' + (-days) + ' day' + (days === -1 ? '' : 's') + ' ago — update the sheet if done'
       : days === 0 ? '**TODAY**' : days === 1 ? '**tomorrow**' : 'in **' + days + ' days**';
-    postDiscord_(hook, '⏰ **' + r.company + '** — ' + (r.role || 'role not stated') + '\n' + what + ' ' + when +
+    sendOrQueue_(hook, '⏰ **' + r.company + '** — ' + (r.role || 'role not stated') + '\n' + what + ' ' + when +
       ' (' + Utilities.formatDate(r.deadline, CONFIG.TIMEZONE, 'EEE d MMM') + ')');
     apps.getRange(r.row, COL.REMINDED).setValue(plan.newSent);
   });
@@ -714,7 +715,7 @@ function checkForwardingAlive_(hook) {
   const last = Number(props.getProperty('LAST_JOB_EMAIL_MS')) || Number(props.getProperty('SETUP_MS')) || Date.now();
   const days = Math.floor((Date.now() - last) / 86400000);
   if (days >= CONFIG.FORWARDING_ALARM_DAYS) {
-    postDiscord_(hook, '⚠️ No emails have been forwarded from ' + CONFIG.JOB_EMAILS.join(', ') + ' for ' + days +
+    sendOrQueue_(hook, '⚠️ No emails have been forwarded from ' + CONFIG.JOB_EMAILS.join(', ') + ' for ' + days +
       ' days. Check Outlook → Settings → Mail → Forwarding is still on (and check your Hotmail Junk folder).');
   }
 }
@@ -888,6 +889,63 @@ function callOpenAI_(apiKey, messages) {
     if (text.indexOf('insufficient_quota') !== -1) throw new Error('OpenAI account is out of credit — top up at platform.openai.com.');
     throw new Error('OpenAI error ' + code + ': ' + text.slice(0, 300));
   }
+}
+
+// ---------- Discord outbox: alerts are never lost ----------
+// Discord sometimes rate-limits Google's shared servers (error 429 / 1015).
+// Failed alerts are saved here and re-sent, in order, on the next run.
+const OUTBOX_KEY = 'DISCORD_OUTBOX';
+const OUTBOX_MAX_CHARS = 8500; // Script Properties hold up to 9 KB per value
+
+function readOutbox_() {
+  try { return JSON.parse(PropertiesService.getScriptProperties().getProperty(OUTBOX_KEY) || '[]'); }
+  catch (e) { return []; }
+}
+
+function writeOutbox_(items) {
+  // keep the newest items that fit, so one bad day can't overflow storage
+  while (items.length && JSON.stringify(items).length > OUTBOX_MAX_CHARS) items.shift();
+  const props = PropertiesService.getScriptProperties();
+  if (items.length) props.setProperty(OUTBOX_KEY, JSON.stringify(items));
+  else props.deleteProperty(OUTBOX_KEY);
+}
+
+/** Sends now if possible; otherwise queues. Keeps alerts in their original order. */
+function sendOrQueue_(hook, content) {
+  const queue = readOutbox_();
+  if (queue.length) { queue.push({ t: Date.now(), c: content }); writeOutbox_(queue); return false; }
+  try {
+    postDiscord_(hook, content);
+    Utilities.sleep(1500); // spacing between posts avoids triggering Discord's limit
+    return true;
+  } catch (e) {
+    queue.push({ t: Date.now(), c: content });
+    writeOutbox_(queue);
+    return false;
+  }
+}
+
+/** Re-sends queued alerts, oldest first. Stops at the first failure and tries again next run. */
+function flushOutbox_(hook) {
+  const queue = readOutbox_();
+  if (!queue.length) return;
+  while (queue.length) {
+    const item = queue[0];
+    const late = Date.now() - item.t > 15 * 60000;
+    try {
+      postDiscord_(hook, (late ? '🕒 *Delayed alert (' +
+        Utilities.formatDate(new Date(item.t), CONFIG.TIMEZONE, 'd MMM, HH:mm') + ')*\n' : '') + item.c);
+    } catch (e) {
+      writeOutbox_(queue);
+      if (Date.now() - queue[0].t > 6 * 3600000) {
+        notifyError_('Discord delivery', new Error(queue.length + ' alert(s) waiting for over 6 hours. Check the webhook URL.'));
+      }
+      return;
+    }
+    queue.shift();
+    Utilities.sleep(1500);
+  }
+  writeOutbox_(queue);
 }
 
 function postDiscord_(hook, content) {

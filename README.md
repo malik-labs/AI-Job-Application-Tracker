@@ -38,7 +38,7 @@ I apply to a lot of first-line IT roles, and keeping track of who replied, who r
 - **AI guardrails:** a strict output schema, email content treated as untrusted input (prompt-injection defence), and every AI field checked by code before it can change a record
 - **Data integrity rules:** a status state machine that blocks downgrades (a late "thanks for applying" can't undo an interview invite), company and role matching with name normalisation, and review flags instead of guesses
 - **Secrets management:** API keys kept in Script Properties, never in the source code, on a prepaid account that can't overspend
-- **Reliability engineering:** de-duplicated error alerts, an email fallback if Discord is down, poison-message quarantine and a forwarding heartbeat
+- **Reliability engineering:** a Discord outbox that queues and retries rate-limited alerts in order, de-duplicated error alerts, an email fallback, poison-message quarantine and a forwarding heartbeat
 - **Spreadsheet engineering:** data validation, conditional formatting and a live dashboard built entirely from formulas (`FILTER`, `SORTN`, `SPARKLINE`, `SUMPRODUCT`)
 - **Debugging in production:** found and fixed a bug where new rows landed at row 1001 (see [What I Learned](#what-i-learned))
 
@@ -57,7 +57,7 @@ I apply to a lot of first-line IT roles, and keeping track of who replied, who r
 | **Runs on** | Google Apps Script: serverless, nothing to host |
 | **Triggers** | Email check every 10 min · reminders daily at 10:00 · sheet edits |
 | **AI model** | GPT-5.4 mini, structured JSON output |
-| **Code** | ~940 lines of JavaScript in [`src/Code.gs`](src/Code.gs), 39 functions |
+| **Code** | ~1,000 lines of JavaScript in [`src/Code.gs`](src/Code.gs), 43 functions |
 | **Running cost** | £0 hosting · AI under 1p per email (a $5 top-up lasts weeks to months) |
 | **Outputs** | Applications tab · Dashboard tab · Log tab (audit trail) · Discord alerts |
 
@@ -75,7 +75,7 @@ The first version was a working but plain spreadsheet. I then added a design lay
 <img src="images/discord-alerts.png" alt="Discord channel: connection test, a self-reported error, and a new application alert with summary and email link"/>
 </p>
 
-The first message is the connection test from `setup`. The 🛠️ message is a safety net doing its job: Discord briefly rate-limited the webhook (error 1015), and instead of failing silently the tracker reported it. The last message is a real application alert, with the company, role, what happened and a link that opens the original email.
+The first message is the connection test from `setup`. The 🛠️ message is a safety net doing its job: Discord briefly rate-limited the webhook (error 1015), and instead of failing silently the tracker reported it. That led me to add an **outbox**: alerts that can't be delivered are saved and re-sent in order on the next run, so none are lost. The last message is a real application alert, with the company, role, what happened and a link that opens the original email.
 
 <h2>The Audit Trail</h2>
 
