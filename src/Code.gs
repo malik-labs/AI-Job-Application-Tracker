@@ -95,6 +95,9 @@ function onOpen() {
     .addItem('Apply design & refresh dashboard', 'styleTracker')
     .addItem('Tidy rows (move data to the top)', 'tidyRows')
     .addItem('Fix "Open email" links from bulk forwards', 'repairEmailLinks')
+    .addSeparator()
+    .addItem('Connect Hotmail (read it directly)', 'connectHotmail')
+    .addItem('Disconnect Hotmail (go back to forwarding)', 'disconnectHotmail')
     .addToUi();
 }
 
@@ -421,7 +424,9 @@ function processNewEmails_() {
   if (String(log.getRange(1, LOG_HEADERS.length).getValue()) !== LOG_HEADERS[LOG_HEADERS.length - 1]) {
     log.getRange(1, 1, 1, LOG_HEADERS.length).setValues([LOG_HEADERS]);
   }
-  checkForwarding_(hook);
+  const direct = graphConnected_();
+  if (!direct) checkForwarding_(hook);   // the forwarding watchdog only matters when reading forwarded mail
+  else pollPendingConnect_(hook);
 
   const startMs = Date.now();
   const lastScan = Number(props.getProperty('LAST_SCAN_MS')) || (startMs - CONFIG.BACKFILL_DAYS * 86400000);
@@ -436,6 +441,13 @@ function processNewEmails_() {
       .forEach(r => { if (r[0]) processedRfc.add(String(r[0])); });
   }
   readCanaryIds_().forEach(id => processed.add(id));
+
+  // Hotmail connected directly: read it through Microsoft Graph instead of forwarded Gmail
+  if (direct) {
+    processGraphEmails_({ apps, log, props, hook, apiKey, processed, processedRfc, startMs, aiCalls: 0,
+      addrs: CONFIG.JOB_EMAILS.map(a => a.toLowerCase()), skip: CONFIG.SKIP_SENDERS.map(x => x.toLowerCase()) });
+    return;
+  }
 
   // Search Gmail (including Spam) for mail sent to the job address(es)
   const addrs = CONFIG.JOB_EMAILS.map(a => a.toLowerCase());
@@ -551,7 +563,7 @@ function handleEmail_(ctx, info) {
     outcome = applyResult_(ctx.apps, rows, info, ai);
   } catch (err) {
     // Retry a failing email up to 3 runs, then park it so it can't block the queue.
-    const failKey = 'FAIL_' + info.id;
+    const failKey = 'FAIL_' + shortHash_(info.id);
     const fails = Number(ctx.props.getProperty(failKey) || 0) + 1;
     ctx.props.setProperty(failKey, String(fails));
     if (fails < 3) throw err;
@@ -602,6 +614,175 @@ function processBundle_(ctx, info, bundle) {
       ' one at a time instead.\n' + info.link);
   }
   return true;
+}
+
+// ===================== HOTMAIL DIRECT (MICROSOFT GRAPH) =====================
+// Reads the job inbox directly with read-only permission, so Outlook forwarding is no longer needed.
+// Uses Microsoft's "device code" sign-in: no password ever touches this script, and no secret key to expire.
+const MS_AUTH = 'https://login.microsoftonline.com/consumers/oauth2/v2.0';
+const MS_SCOPE = 'offline_access User.Read Mail.Read';
+const GRAPH = 'https://graph.microsoft.com/v1.0';
+
+function graphConnected_() {
+  return !!PropertiesService.getScriptProperties().getProperty('MS_REFRESH_TOKEN');
+}
+
+/** Menu / editor: links the tracker to your Hotmail. Follow the code it shows (also posted to Discord). */
+function connectHotmail() {
+  runSafely_('Connecting Hotmail', () => {
+    const p = PropertiesService.getScriptProperties();
+    const clientId = requireProp_('MS_CLIENT_ID');
+    const res = UrlFetchApp.fetch(MS_AUTH + '/devicecode', {
+      method: 'post', payload: { client_id: clientId, scope: MS_SCOPE }, muteHttpExceptions: true });
+    const d = JSON.parse(res.getContentText());
+    if (!d.device_code) throw new Error('Microsoft refused the request: ' + (d.error_description || res.getContentText()).slice(0, 300));
+    p.setProperties({ MS_DEVICE_CODE: d.device_code, MS_DEVICE_EXPIRES: String(Date.now() + d.expires_in * 1000),
+      MS_DEVICE_INTERVAL: String(d.interval || 5) });
+    const msg = '🔑 **Connect your Hotmail to the job tracker**\n1. Open ' + d.verification_uri +
+      '\n2. Enter the code **' + d.user_code + '**\n3. Sign in as ' + CONFIG.JOB_EMAILS[0] + ' and accept "read your mail".' +
+      '\nThe code works for ' + Math.round(d.expires_in / 60) + ' minutes.';
+    console.log(msg.replace(/\*\*/g, ''));
+    try { postDiscord_(requireProp_('DISCORD_WEBHOOK_URL'), msg); } catch (e) { /* the log has it too */ }
+    try { SpreadsheetApp.getActiveSpreadsheet().toast('Go to ' + d.verification_uri + ' and enter ' + d.user_code, 'Connect Hotmail', 60); } catch (e) {}
+    // Wait here for up to ~5 minutes; if you take longer, the 10-minute email check finishes the job.
+    const until = Math.min(Date.now() + 300000, Number(p.getProperty('MS_DEVICE_EXPIRES')));
+    while (Date.now() < until) {
+      Utilities.sleep(Number(p.getProperty('MS_DEVICE_INTERVAL')) * 1000);
+      if (pollDeviceCode_()) return;
+    }
+    console.log('Still waiting. Finish signing in; the next email check (within 10 minutes) completes the connection.');
+  });
+}
+
+/** One poll of Microsoft's sign-in. Returns true once connected. */
+function pollDeviceCode_() {
+  const p = PropertiesService.getScriptProperties();
+  const code = p.getProperty('MS_DEVICE_CODE');
+  if (!code) return false;
+  if (Date.now() > Number(p.getProperty('MS_DEVICE_EXPIRES') || 0)) {
+    ['MS_DEVICE_CODE', 'MS_DEVICE_EXPIRES', 'MS_DEVICE_INTERVAL'].forEach(k => p.deleteProperty(k));
+    console.log('The sign-in code expired. Run connectHotmail again.');
+    return false;
+  }
+  const res = UrlFetchApp.fetch(MS_AUTH + '/token', { method: 'post', muteHttpExceptions: true, payload: {
+    grant_type: 'urn:ietf:params:oauth:grant-type:device_code', client_id: requireProp_('MS_CLIENT_ID'), device_code: code } });
+  const t = JSON.parse(res.getContentText());
+  if (t.error === 'authorization_pending') return false;
+  if (t.error === 'slow_down') { p.setProperty('MS_DEVICE_INTERVAL', String(Number(p.getProperty('MS_DEVICE_INTERVAL')) + 5)); return false; }
+  ['MS_DEVICE_CODE', 'MS_DEVICE_EXPIRES', 'MS_DEVICE_INTERVAL'].forEach(k => p.deleteProperty(k));
+  if (!t.refresh_token) throw new Error('Sign-in did not complete: ' + (t.error_description || t.error || 'no token').slice(0, 300));
+  saveMsTokens_(t);
+  const me = graphGet_(GRAPH + '/me?$select=userPrincipalName,mail');
+  const who = String(me.mail || me.userPrincipalName || '').toLowerCase();
+  if (CONFIG.JOB_EMAILS.map(a => a.toLowerCase()).indexOf(who) === -1) {
+    disconnectHotmail_();
+    throw new Error('You signed in as ' + who + ', but the job inbox is ' + CONFIG.JOB_EMAILS.join(', ') + '. Run connectHotmail again.');
+  }
+  // Start from the last email that arrived through forwarding, so any gap is filled automatically
+  const lastFwd = Number(p.getProperty('LAST_JOB_EMAIL_MS')) || 0;
+  const start = Math.min(Date.now(), lastFwd ? lastFwd : Date.now() - 86400000);
+  p.setProperty('GRAPH_SCAN_MS', String(Math.max(start, Date.now() - 7 * 86400000)));
+  const done = '✅ **Hotmail connected directly** (' + who + '). The tracker now reads it itself every ' +
+    CONFIG.CHECK_EVERY_MINUTES + ' minutes, even with your computer off. Outlook forwarding is no longer needed.';
+  console.log(done.replace(/\*\*/g, ''));
+  try { postDiscord_(requireProp_('DISCORD_WEBHOOK_URL'), done); } catch (e) {}
+  return true;
+}
+
+function pollPendingConnect_(hook) {
+  try { pollDeviceCode_(); } catch (e) { console.warn(e); }
+}
+
+function disconnectHotmail() {
+  disconnectHotmail_();
+  console.log('Disconnected. The tracker is back to reading forwarded email in Gmail.');
+  try { SpreadsheetApp.getActiveSpreadsheet().toast('Disconnected: back to forwarding.', 'Job Tracker', 8); } catch (e) {}
+}
+
+function disconnectHotmail_() {
+  const p = PropertiesService.getScriptProperties();
+  ['MS_REFRESH_TOKEN', 'GRAPH_SCAN_MS', 'MS_DEVICE_CODE', 'MS_DEVICE_EXPIRES', 'MS_DEVICE_INTERVAL'].forEach(k => p.deleteProperty(k));
+  CacheService.getScriptCache().remove('MS_ACCESS_TOKEN');
+}
+
+function saveMsTokens_(t) {
+  if (t.refresh_token) PropertiesService.getScriptProperties().setProperty('MS_REFRESH_TOKEN', t.refresh_token);
+  if (t.access_token) CacheService.getScriptCache().put('MS_ACCESS_TOKEN', t.access_token, Math.max(60, Math.min(3000, (t.expires_in || 3600) - 300)));
+}
+
+function msAccessToken_(forceRefresh) {
+  const cache = CacheService.getScriptCache();
+  const cached = !forceRefresh && cache.get('MS_ACCESS_TOKEN');
+  if (cached) return cached;
+  const p = PropertiesService.getScriptProperties();
+  const res = UrlFetchApp.fetch(MS_AUTH + '/token', { method: 'post', muteHttpExceptions: true, payload: {
+    grant_type: 'refresh_token', client_id: requireProp_('MS_CLIENT_ID'),
+    refresh_token: p.getProperty('MS_REFRESH_TOKEN'), scope: MS_SCOPE } });
+  const t = JSON.parse(res.getContentText());
+  if (!t.access_token) {
+    if (t.error === 'invalid_grant') {
+      throw new Error('Hotmail connection expired (Microsoft needs you to sign in again). In Apps Script, run connectHotmail. ' +
+        'Nothing is lost: missed emails are read as soon as you reconnect.');
+    }
+    throw new Error('Microsoft token error: ' + (t.error_description || res.getContentText()).slice(0, 300));
+  }
+  saveMsTokens_(t);   // Microsoft rotates the refresh token on every use
+  return t.access_token;
+}
+
+function graphGet_(url) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const res = UrlFetchApp.fetch(url, { muteHttpExceptions: true, headers: {
+      Authorization: 'Bearer ' + msAccessToken_(attempt > 0), Prefer: 'outlook.body-content-type="text"' } });
+    const code = res.getResponseCode();
+    if (code === 401 && attempt === 0) continue;          // token went stale: refresh once
+    if (code >= 200 && code < 300) return JSON.parse(res.getContentText());
+    throw new Error('Microsoft Graph error ' + code + ': ' + res.getContentText().slice(0, 300));
+  }
+}
+
+/** Reads new mail in every Hotmail folder (Focused, Other, Junk...) and runs each email through the usual pipeline. */
+function processGraphEmails_(ctx) {
+  const p = ctx.props;
+  const last = Number(p.getProperty('GRAPH_SCAN_MS')) || (ctx.startMs - 86400000);
+  const since = new Date(last - 3600000).toISOString();   // 1-hour overlap, like the Gmail path
+  let url = GRAPH + '/me/messages?$top=50' +
+    '&$filter=' + encodeURIComponent('receivedDateTime ge ' + since + ' and isDraft eq false') +
+    '&$orderby=' + encodeURIComponent('receivedDateTime asc') +
+    '&$select=id,internetMessageId,subject,from,receivedDateTime,body,webLink';
+  const msgs = [];
+  for (let page = 0; url && page < 20; page++) {
+    const r = graphGet_(url);
+    (r.value || []).forEach(m => msgs.push(m));
+    url = r['@odata.nextLink'];
+  }
+  const todo = msgs.filter(m => !ctx.processed.has('ms:' + m.id));
+  let lastDone = last, stopped = false, handled = 0;
+  for (const m of todo) {
+    if (handled >= CONFIG.MAX_EMAILS_PER_RUN * 3 || outOfBudget_(ctx)) { stopped = true; break; }
+    const recvMs = Date.parse(m.receivedDateTime);
+    const fa = (m.from && m.from.emailAddress) || {};
+    const addr = String(fa.address || '').toLowerCase();
+    const info = {
+      id: 'ms:' + m.id,
+      date: new Date(recvMs), received: new Date(recvMs),
+      from: (fa.name ? fa.name + ' <' + addr + '>' : addr) || '(unknown sender)',
+      subject: m.subject || '(no subject)',
+      rfc: String(m.internetMessageId || '').slice(0, 250),
+      link: m.webLink || 'https://outlook.live.com/mail/',
+      body: cleanBody_(m.body && m.body.content),
+    };
+    // Your own sent mail and the old forwarding test emails are not job updates
+    if (ctx.addrs.indexOf(addr) !== -1 || isCanary_(info)) {
+      ctx.processed.add(info.id);
+      lastDone = Math.max(lastDone, recvMs);
+      continue;
+    }
+    handleEmail_(ctx, info);
+    handled++;
+    lastDone = Math.max(lastDone, recvMs);
+  }
+  p.setProperty('GRAPH_SCAN_MS', String(stopped ? lastDone : ctx.startMs));
 }
 
 // ===================== OWN LINK FOR EACH UNPACKED EMAIL =====================

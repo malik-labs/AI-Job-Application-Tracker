@@ -200,6 +200,17 @@ Sign in to a **different** Google account (not the tracker's Gmail), create a ne
 
 ---
 
+<h2>Direct Mode: Reading Hotmail Without Forwarding</h2>
+
+Outlook forwarding kept pausing itself every few hours, so the tracker can now skip it entirely and read the job inbox directly through **Microsoft Graph**, with read-only `Mail.Read` permission. It runs on Google's servers like everything else, so nothing depends on my PC being on.
+
+- **Sign-in:** OAuth 2.0 device-code flow against the `/consumers` endpoint. `connectHotmail` posts a one-time code to Discord; I enter it at microsoft.com/devicelogin and approve. No password or client secret is stored, only a refresh token that Microsoft rotates on every use.
+- **Reading:** every 10 minutes it pulls new messages from every folder (Focused, Other, Junk) via `/me/messages`, with a 1-hour overlap, and runs them through the same AI pipeline. "Open email" links straight to the message in Outlook.
+- **Catch-up:** it starts from the last forwarded email, so any gap left by forwarding is filled automatically. Duplicates are skipped by RFC Message-ID.
+- **If Microsoft ever revokes access:** the next run posts a "reconnect" alert, and anything missed is read as soon as it's reconnected.
+
+To set it up: register a free app in Microsoft Entra (personal accounts, *Allow public client flows* = Yes), save its client ID as the `MS_CLIENT_ID` Script Property, then run **Job Tracker › Connect Hotmail**. Forwarding mode and the watchdog below remain as a fallback (*Disconnect Hotmail*).
+
 <h2>Forwarding Watchdog</h2>
 
 The weakest link isn't the code, it's Outlook forwarding: Microsoft periodically pauses it until the account is re-verified, and nothing tells you. The tracker can't fix that, but it can notice within hours instead of days.
