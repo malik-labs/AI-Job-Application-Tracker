@@ -619,6 +619,8 @@ function importToGmail_(raw, rfc) {
   try {
     const res = Gmail.Users.Messages.insert({ labelIds: [importLabelId_()] }, 'me',
       Utilities.newBlob(raw, 'message/rfc822'), { internalDateSource: 'dateHeader' });
+    // Gmail can add the copy to the inbox anyway: keep it out, it only exists for the link
+    try { if (res && res.id) Gmail.Users.Messages.modify({ removeLabelIds: ['INBOX'] }, 'me', res.id); } catch (e) { /* cosmetic */ }
     if (key && res && res.threadId) {
       map[key] = res.threadId;
       const keys = Object.keys(map);
