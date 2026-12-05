@@ -63,6 +63,7 @@ const COL = { COMPANY: 1, ROLE: 2, LOCATION: 3, APPLIED: 4, STATUS: 5, DEADLINE:
 const HEADERS_V1 = ['COMPANY', 'ROLE', 'DATE APPLIED', 'STATUS', 'ACTION DEADLINE',
   'NEEDS REVIEW', 'LAST UPDATE', 'LAST EMAIL', 'EMAIL LINK', 'NOTES', 'REMINDERS SENT'];
 const WORK_MODES = ['Remote', 'Hybrid', 'On-site'];
+const IMPORT_LABEL = 'JT-unpacked';   // Gmail label for emails unpacked from a bulk forward (each gets its own link)
 const LOG_HEADERS = ['LOGGED AT', 'EMAIL DATE', 'FROM', 'SUBJECT', 'MESSAGE ID', 'RESULT', 'ROW', 'DETAILS', 'EMAIL ID (RFC)'];
 
 const STATUSES = ['TO APPLY', 'APPLIED', 'ASSESSMENT', 'ASSESSMENT DONE', 'INTERVIEW',
@@ -93,6 +94,7 @@ function onOpen() {
     .addItem('Test connections', 'testConnections')
     .addItem('Apply design & refresh dashboard', 'styleTracker')
     .addItem('Tidy rows (move data to the top)', 'tidyRows')
+    .addItem('Fix "Open email" links from bulk forwards', 'repairEmailLinks')
     .addToUi();
 }
 
@@ -438,7 +440,8 @@ function processNewEmails_() {
   // Search Gmail (including Spam) for mail sent to the job address(es)
   const addrs = CONFIG.JOB_EMAILS.map(a => a.toLowerCase());
   const addrQuery = addrs.map(a => 'to:' + a + ' cc:' + a + ' from:' + a).join(' ');
-  const query = 'in:anywhere -in:chats after:' + Math.floor(sinceMs / 1000) + ' {' + addrQuery + '}';
+  const query = 'in:anywhere -in:chats -label:' + IMPORT_LABEL.toLowerCase() + ' after:' + Math.floor(sinceMs / 1000) +
+    ' {' + addrQuery + '}';
   const threads = [];
   for (let start = 0; start < 2000; start += 500) {
     const page = GmailApp.search(query, start, 500);
@@ -539,6 +542,8 @@ function handleEmail_(ctx, info) {
     const rows = readApps_(ctx.apps);
     ctx.aiCalls++;
     const ai = classifyEmail_(ctx.apiKey, info, rows);
+    // Unpacked from a bulk forward: give it its own Gmail copy so "Open email" opens this email, not the bundle
+    if (ai && ai.is_application_update === true && info.resolveLink) info.link = info.resolveLink() || info.link;
     if (info.manualForward) {
       const orig = parseIsoDate_(ai && ai.original_date);
       if (orig && orig.getTime() <= Date.now() + 86400000 && Date.now() - orig.getTime() < 120 * 86400000) info.date = orig;
@@ -566,7 +571,11 @@ function handleEmail_(ctx, info) {
 /** Processes each attached email as if it had arrived on its own. Returns false if it ran out of time. */
 function processBundle_(ctx, info, bundle) {
   const n = bundle.emails.length;
-  for (let i = 0; i < n; i++) {
+  // Oldest first, so a later rejection or interview invite is never undone by an earlier "thanks for applying".
+  // (The #number in each ID stays tied to the attachment's position, so reruns stay consistent.)
+  const order = bundle.emails.map((e, i) => i)
+    .sort((a, b) => ((bundle.emails[a].date || 0) - (bundle.emails[b].date || 0)) || a - b);
+  for (const i of order) {
     const e = bundle.emails[i];
     const sub = {
       id: info.id + '#' + (i + 1),
@@ -577,6 +586,7 @@ function processBundle_(ctx, info, bundle) {
       rfc: e.rfc,
       link: info.link,
       body: e.body,
+      resolveLink: () => importToGmail_(e.raw, e.rfc),
     };
     if (ctx.processed.has(sub.id)) continue;          // done in an earlier run
     if (outOfBudget_(ctx)) return false;               // finish the rest next run
@@ -592,6 +602,96 @@ function processBundle_(ctx, info, bundle) {
       ' one at a time instead.\n' + info.link);
   }
   return true;
+}
+
+// ===================== OWN LINK FOR EACH UNPACKED EMAIL =====================
+/**
+ * Puts a copy of an unpacked email into this Gmail (label JT-unpacked, not the inbox) so it has its own link.
+ * Needs the Gmail API advanced service (Apps Script: Services + → Gmail API). Returns null if unavailable.
+ */
+function importToGmail_(raw, rfc) {
+  if (typeof Gmail === 'undefined' || !raw) return null;
+  const p = PropertiesService.getScriptProperties();
+  let map = {};
+  try { map = JSON.parse(p.getProperty('JT_IMPORTED') || '{}'); } catch (e) { map = {}; }
+  const key = rfc ? shortHash_(rfc) : '';
+  if (key && map[key]) return threadLink_(map[key]);
+  try {
+    const res = Gmail.Users.Messages.insert({ labelIds: [importLabelId_()] }, 'me',
+      Utilities.newBlob(raw, 'message/rfc822'), { internalDateSource: 'dateHeader' });
+    if (key && res && res.threadId) {
+      map[key] = res.threadId;
+      const keys = Object.keys(map);
+      keys.slice(0, Math.max(0, keys.length - 200)).forEach(k => delete map[k]);   // stay under the 9 KB limit
+      p.setProperty('JT_IMPORTED', JSON.stringify(map));
+    }
+    return res && res.threadId ? threadLink_(res.threadId) : null;
+  } catch (e) {
+    console.warn('Could not copy unpacked email into Gmail: ' + e);
+    return null;
+  }
+}
+
+function importLabelId_() {
+  const p = PropertiesService.getScriptProperties();
+  const cached = p.getProperty('JT_LABEL_ID');
+  if (cached) return cached;
+  if (!GmailApp.getUserLabelByName(IMPORT_LABEL)) GmailApp.createLabel(IMPORT_LABEL);
+  const found = (Gmail.Users.Labels.list('me').labels || []).find(l => l.name === IMPORT_LABEL);
+  if (!found) throw new Error('Label ' + IMPORT_LABEL + ' not found');
+  p.setProperty('JT_LABEL_ID', found.id);
+  return found.id;
+}
+
+function threadLink_(threadId) {
+  return 'https://mail.google.com/mail/?authuser=' + encodeURIComponent(Session.getEffectiveUser().getEmail()) +
+    '#all/' + threadId;
+}
+
+function shortHash_(s) {
+  return Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, String(s))).slice(0, 16);
+}
+
+/** One-off: rows whose "Open email" points at a whole bulk forward get a link to their own email instead. */
+function repairEmailLinks() {
+  runSafely_('Fixing email links', () => withLock_(() => {
+    if (typeof Gmail === 'undefined') {
+      throw new Error('Add the Gmail API service first: Apps Script → Services (+) → Gmail API → Add.');
+    }
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const apps = ss.getSheetByName(SHEET_APPS), log = ss.getSheetByName(SHEET_LOG);
+    if (!apps || !log || log.getLastRow() < 2 || apps.getLastRow() < 2) return;
+    const L = log.getRange(2, 1, log.getLastRow() - 1, LOG_HEADERS.length).getValues();
+    const threadToBundle = {};
+    L.filter(r => String(r[5]).indexOf('Bundle:') === 0).forEach(r => {
+      try { threadToBundle[GmailApp.getMessageById(String(r[4])).getThread().getId()] = String(r[4]); } catch (e) { /* deleted */ }
+    });
+    const n = apps.getLastRow() - 1;
+    const vals = apps.getRange(2, 1, n, HEADERS.length).getValues();
+    const forms = apps.getRange(2, 1, n, HEADERS.length).getFormulas();
+    const parsed = {};
+    let fixed = 0, missed = 0;
+    vals.forEach((v, i) => {
+      const m = String(forms[i][COL.LINK - 1]).match(/#all\/([A-Za-z0-9]+)/);
+      const bid = m && threadToBundle[m[1]];
+      if (!bid) return;
+      const last = String(v[COL.LAST_EMAIL - 1]);
+      const lines = L.filter(r => String(r[4]).indexOf(bid + '#') === 0 && String(r[3]) && last.indexOf(String(r[3]).slice(0, 100)) === 0);
+      const summaryOf = r => String(r[7]).split(' | review:')[0];
+      const hit = lines.find(r => last === (String(r[3]) + (summaryOf(r) ? ' — ' + summaryOf(r) : '')).slice(0, 250)) ||
+                  lines[lines.length - 1];
+      if (!hit) { missed++; return; }
+      if (!parsed[bid]) parsed[bid] = unpackAttachedEmails_(GmailApp.getMessageById(bid)).emails;
+      const e = parsed[bid][Number(String(hit[4]).split('#')[1]) - 1];
+      const link = e && importToGmail_(e.raw, e.rfc);
+      if (!link) { missed++; return; }
+      apps.getRange(i + 2, COL.LINK).setFormula('=HYPERLINK("' + link + '","Open email")');
+      fixed++;
+    });
+    const msg = 'Fixed ' + fixed + ' link' + (fixed === 1 ? '' : 's') + (missed ? ', ' + missed + ' could not be matched' : '') + '.';
+    console.log(msg);
+    try { ss.toast(msg, 'Job Tracker', 8); } catch (e) { /* run from the editor */ }
+  }));
 }
 
 // ===================== ATTACHED EMAILS (MIME) =====================
@@ -637,7 +737,12 @@ function findAttachedEmails_(root) {
       const meta = (n.headers['content-disposition'] || '') + ';' + (n.headers['content-type'] || '');
       const name = ((meta.match(/name\*?\s*=\s*"?([^";]+)"?/i) || [])[1] || '').trim();
       if (n.ctype === 'message/rfc822' || /\.eml$/i.test(name)) {
-        if (out.emails.length < 50) out.emails.push(readEmbedded_(parseMime_(decodePart_(n))));
+        if (out.emails.length < 50) {
+          const raw = decodePart_(n);
+          const e = readEmbedded_(parseMime_(raw));
+          e.raw = raw;
+          out.emails.push(e);
+        }
         return;
       }
       if (n.ctype === 'application/vnd.ms-outlook' || /\.msg$/i.test(name)) { out.unreadable++; return; }
@@ -722,6 +827,8 @@ function classifyEmail_(apiKey, info, rows) {
     '  offer, rejection, withdrawal confirmation) or a recruiter/employer inviting them to apply for one specific named role.',
     '  It is FALSE for job alerts, "jobs you may like", newsletters, marketing, account/password/verification emails,',
     '  profile-view notifications and generic mass recruiting.',
+    '  Whether the employer is already in the tracker NEVER matters: a job site confirming an application was sent',
+    '  to a new employer or agency is an application update (APPLIED) with matched_row null.',
     '- status must be one of: ' + STATUSES.join(', ') + '.',
     '  TO APPLY = invited to apply for a specific role. APPLIED = application received/submitted.',
     '  ASSESSMENT = asked to complete a test/assessment/video interview. ASSESSMENT DONE = they confirm it was completed.',
@@ -740,6 +847,8 @@ function classifyEmail_(apiKey, info, rows) {
     '- deadline = a date the candidate must act by or attend (assessment due date, interview date, application closing date).',
     '  "explicit" if the date is written in the email. "calculated" if worked out from relative wording such as',
     '  "within 3 days" using the email date. null if none. Never invent a date.',
+    '  How long the EMPLOYER says they will take to reply ("we aim to respond within 2 weeks", "you will hear from us',
+    '  within 4 weeks") is NOT a deadline: set deadline null for that.',
     '- confidence = "high" only if the employer and the status are both clearly stated. Otherwise "low".',
     '- summary = what happened, in 15 words or fewer, plain English.',
     '- If the email is marked FORWARDED BY CANDIDATE, the candidate forwarded it from their own job inbox.',
@@ -854,8 +963,12 @@ function applyResult_(sheet, rows, info, ai) {
     }
   }
 
+  // An older email (e.g. from a bulk catch-up) may fill gaps but never overwrites newer information
+  const rowUpdated = toDate_(v[COL.UPDATED - 1]);
+  const isNewer = !rowUpdated || info.date.getTime() >= rowUpdated.getTime();
+
   let deadlineChanged = false;
-  if (deadline) {
+  if (deadline && (isNewer || !toDate_(v[COL.DEADLINE - 1]))) {
     const old = toDate_(v[COL.DEADLINE - 1]);
     if (!old || dateKey_(old) !== dateKey_(deadline)) {
       v[COL.DEADLINE - 1] = deadline;
@@ -867,16 +980,22 @@ function applyResult_(sheet, rows, info, ai) {
   if (!v[COL.ROLE - 1] && role) v[COL.ROLE - 1] = role;
   // Location: only ever fills a blank cell, so anything you typed yourself is never overwritten
   if (!String(v[COL.LOCATION - 1] || '').trim() && location) v[COL.LOCATION - 1] = location;
-  if (!v[COL.APPLIED - 1] && newStatus === 'APPLIED') v[COL.APPLIED - 1] = info.date;
+  // Date applied = the earliest "application received" email, even if it arrives after a later update
+  const appliedNow = toDate_(v[COL.APPLIED - 1]);
+  if ((status === 'APPLIED' || newStatus === 'APPLIED') && (!appliedNow || info.date < appliedNow)) {
+    v[COL.APPLIED - 1] = info.date;
+  }
   v[COL.STATUS - 1] = newStatus;
   const wasReview = v[COL.REVIEW - 1] === true;
   v[COL.REVIEW - 1] = wasReview || reasons.length > 0;
-  v[COL.UPDATED - 1] = info.date;
-  v[COL.LAST_EMAIL - 1] = lastEmailText;
-  v[COL.LINK - 1] = linkFormula;
+  if (isNewer) {
+    v[COL.UPDATED - 1] = info.date;
+    v[COL.LAST_EMAIL - 1] = lastEmailText;
+    v[COL.LINK - 1] = linkFormula;
+  }
   // keep any formulas you put in cells the script didn't change (e.g. in NOTES)
   for (let j = 0; j < v.length; j++) {
-    if (formulas[j] && v[j] === before[j] && j !== COL.LINK - 1) v[j] = formulas[j];
+    if (formulas[j] && v[j] === before[j] && (j !== COL.LINK - 1 || !isNewer)) v[j] = formulas[j];
   }
   range.setValues([v]);
 

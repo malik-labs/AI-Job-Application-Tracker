@@ -212,7 +212,7 @@ The weakest link isn't the code, it's Outlook forwarding: Microsoft periodically
 | **Quiet hours** | Alerts only go out between **09:30 and midnight**. A break overnight is reported at 09:30; a blip that fixes itself overnight isn't reported at all. |
 | **Recovery** | Once mail flows again → "✅ Forwarding is back on". |
 | **Fallback** | If the canary isn't set up, it falls back to warning after 24 hours with no job email. |
-| **Catch-up** | Missed emails can be forwarded from Outlook one by one *or all at once*: select them all, press Forward, send. Outlook attaches them as `.eml` files, and a small MIME parser unpacks each one (headers, base64, quoted-printable, HTML) and processes it as if it had arrived on its own, with its original date. Anything already tracked is skipped by Message-ID or matched to its existing row, so over-selecting is harmless. A single "Fw:" works too: the AI reads the original quoted inside it. |
+| **Catch-up** | Missed emails can be forwarded from Outlook one by one *or all at once*: select them all, press Forward, send. Outlook attaches them as `.eml` files, and a small MIME parser unpacks each one (headers, base64, quoted-printable, HTML) and processes it as if it had arrived on its own, oldest first, with its original date. Each one is also copied into Gmail through the Gmail API (under a `JT-unpacked` label), so its "Open email" link opens that email rather than the whole bundle. An older email can fill gaps in a row but never overwrites newer information. Anything already tracked is skipped by Message-ID or matched to its existing row, so over-selecting is harmless. A single "Fw:" works too: the AI reads the original quoted inside it. |
 
 ---
 
