@@ -58,7 +58,7 @@ I apply to a lot of first-line IT roles, and keeping track of who replied, who r
 | **Runs on** | Google Apps Script: serverless, nothing to host |
 | **Triggers** | Email check every 10 min · reminders daily at 10:00 · sheet edits · forwarding test every 3 h |
 | **AI model** | GPT-5.4 mini, structured JSON output |
-| **Code** | ~1,400 lines of JavaScript in [`src/Code.gs`](src/Code.gs), 68 functions, plus a 30-line [`src/canary-sender.gs`](src/canary-sender.gs) |
+| **Code** | ~1,400 lines of JavaScript in [`src/Code.gs`](src/Code.gs), 67 functions, plus a 30-line [`src/canary-sender.gs`](src/canary-sender.gs) |
 | **Running cost** | £0 hosting · AI under 1p per email (a $5 top-up lasts weeks to months) |
 | **Outputs** | Applications tab · Dashboard tab · Log tab (audit trail) · Discord alerts |
 
