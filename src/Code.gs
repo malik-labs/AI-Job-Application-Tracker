@@ -2,26 +2,36 @@
  * JOB APPLICATION TRACKER — Google Apps Script
  * --------------------------------------------
  * What it does:
- *  1. Every 10 minutes: reads job emails forwarded from Hotmail into Gmail,
- *     asks the AI what each one means, and adds/updates a row in the sheet.
+ *  1. Every 10 minutes: reads new job emails, asks the AI what each one means,
+ *     and adds/updates a row in the sheet.
  *  2. Every change the script makes is posted to Discord.
  *  3. Every morning (~10am): Discord reminders 7, 4, 1 and 0 days before
  *     any assessment / interview / application deadline.
  *  4. If anything breaks, you get a Discord message (or an email if Discord is down).
- *  5. If no job email has been forwarded for 7 days, it warns you that
- *     Hotmail forwarding may have switched itself off.
+ *
+ * Two ways to read the job inbox (one code file, it switches by itself):
+ *  A. Outlook / Hotmail inbox  → read DIRECTLY through Microsoft Graph.
+ *     Add the MS_CLIENT_ID Script Property, then run connectHotmail() once.
+ *  B. Gmail inbox              → read through GmailApp. Put this Gmail address
+ *     (or a +jobs alias of it) in JOB_EMAILS. If your job mail is FORWARDED
+ *     into this Gmail from another address, put that address in JOB_EMAILS
+ *     instead: the forwarding watchdog then checks the forwarding stays on.
  *
  * Secrets are NOT stored in this code. Add them in
  * Project Settings → Script Properties:
  *    OPENAI_API_KEY        your OpenAI API key
  *    DISCORD_WEBHOOK_URL   your Discord channel webhook URL
+ *    MS_CLIENT_ID          (Path A only) your Entra app's Application (client) ID
  *
  * Then run setup() once.
  */
 
 // ===================== SETTINGS (safe to edit) =====================
 const CONFIG = {
-  // Hotmail/Outlook addresses whose emails are forwarded to this Gmail.
+  // Your job inbox address(es).
+  //  Path A (Outlook/Hotmail, read directly): your Hotmail/Outlook address.
+  //  Path B (Gmail): this Gmail address or a +jobs alias of it, e.g. you+jobs@gmail.com,
+  //  or the address you forward into this Gmail from.
   JOB_EMAILS: ['your-job-inbox@hotmail.com'],
 
   TIMEZONE: 'Europe/London',
@@ -97,7 +107,7 @@ function onOpen() {
     .addItem('Fix "Open email" links from bulk forwards', 'repairEmailLinks')
     .addSeparator()
     .addItem('Connect Hotmail (read it directly)', 'connectHotmail')
-    .addItem('Disconnect Hotmail (go back to forwarding)', 'disconnectHotmail')
+    .addItem('Disconnect Hotmail (read Gmail instead)', 'disconnectHotmail')
     .addToUi();
 }
 
@@ -425,8 +435,12 @@ function processNewEmails_() {
     log.getRange(1, 1, 1, LOG_HEADERS.length).setValues([LOG_HEADERS]);
   }
   const direct = graphConnected_();
-  if (!direct) checkForwarding_(hook);   // the forwarding watchdog only matters when reading forwarded mail
-  else pollPendingConnect_(hook);
+  const addrs = CONFIG.JOB_EMAILS.map(a => a.toLowerCase());
+  const me = String(Session.getEffectiveUser().getEmail() || '').toLowerCase();
+  if (direct) pollPendingConnect_(hook);
+  // The forwarding watchdog only matters when mail is forwarded in from ANOTHER address.
+  // Gmail as the job inbox itself (Path B, direct) has nothing that can switch off.
+  else if (addrs.some(a => !isOwnAddress_(a, me))) checkForwarding_(hook);
 
   const startMs = Date.now();
   const lastScan = Number(props.getProperty('LAST_SCAN_MS')) || (startMs - CONFIG.BACKFILL_DAYS * 86400000);
@@ -450,7 +464,6 @@ function processNewEmails_() {
   }
 
   // Search Gmail (including Spam) for mail sent to the job address(es)
-  const addrs = CONFIG.JOB_EMAILS.map(a => a.toLowerCase());
   const addrQuery = addrs.map(a => 'to:' + a + ' cc:' + a + ' from:' + a).join(' ');
   const query = 'in:anywhere -in:chats -label:' + IMPORT_LABEL.toLowerCase() + ' after:' + Math.floor(sinceMs / 1000) +
     ' {' + addrQuery + '}';
@@ -466,6 +479,7 @@ function processNewEmails_() {
     if (m.getDate().getTime() < sinceMs) return;
     if (processed.has(m.getId())) return;
     if (!isForJobInbox_(m, addrs)) return;
+    if (isOwnAddress_(extractEmail_(m.getFrom()), me)) return;   // mail you sent from this Gmail, e.g. replies
     candidates.push(m);
   }));
   candidates.sort((a, b) => a.getDate() - b.getDate());
@@ -680,8 +694,11 @@ function pollDeviceCode_() {
   }
   // Start from the last email that arrived through forwarding, so any gap is filled automatically
   const lastFwd = Number(p.getProperty('LAST_JOB_EMAIL_MS')) || 0;
-  const start = Math.min(Date.now(), lastFwd ? lastFwd : Date.now() - 86400000);
-  p.setProperty('GRAPH_SCAN_MS', String(Math.max(start, Date.now() - 7 * 86400000)));
+  // Switching over from forwarding: carry on from the last forwarded email (at most 7 days back).
+  // Fresh install with no forwarded mail yet: import the same history as the Gmail path (BACKFILL_DAYS).
+  const start = lastFwd ? Math.max(Math.min(Date.now(), lastFwd), Date.now() - 7 * 86400000)
+                        : Date.now() - CONFIG.BACKFILL_DAYS * 86400000;
+  p.setProperty('GRAPH_SCAN_MS', String(start));
   const done = '✅ **Hotmail connected directly** (' + who + '). The tracker now reads it itself every ' +
     CONFIG.CHECK_EVERY_MINUTES + ' minutes, even with your computer off. Outlook forwarding is no longer needed.';
   console.log(done.replace(/\*\*/g, ''));
@@ -695,8 +712,8 @@ function pollPendingConnect_(hook) {
 
 function disconnectHotmail() {
   disconnectHotmail_();
-  console.log('Disconnected. The tracker is back to reading forwarded email in Gmail.');
-  try { SpreadsheetApp.getActiveSpreadsheet().toast('Disconnected: back to forwarding.', 'Job Tracker', 8); } catch (e) {}
+  console.log('Disconnected. The tracker is back to reading Gmail (direct or forwarded).');
+  try { SpreadsheetApp.getActiveSpreadsheet().toast('Disconnected: back to reading Gmail.', 'Job Tracker', 8); } catch (e) {}
 }
 
 function disconnectHotmail_() {
@@ -1483,6 +1500,12 @@ function getOrCreateSheet_(ss, name) {
 }
 
 // ===================== EMAIL HELPERS =====================
+/** True if addr is this Gmail account itself, including a +alias of it (you+jobs@gmail.com). */
+function isOwnAddress_(addr, me) {
+  if (!addr || !me) return false;
+  return String(addr).toLowerCase().replace(/\+[^@]*@/, '@') === me;
+}
+
 function isForJobInbox_(m, addrs) {
   const hay = [m.getTo(), m.getCc(), m.getFrom(), m.getReplyTo()].join(' ').toLowerCase();
   return addrs.some(a => hay.indexOf(a) !== -1);
