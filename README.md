@@ -31,6 +31,11 @@ I apply to a lot of first-line IT roles, and keeping track of who replied, who r
 <br><sub>The dashboard with sample data (a typical mid-search pipeline) so every stage and the Coming up list are visible. Company names in my screenshots are fictional and email addresses are hidden.</sub>
 </p>
 
+<p align="center">
+<img src="images/applications.png" alt="Applications tab: one row per application with company, role, location, date applied, colour-coded status, deadline, review flag, last update, last email and a link to open it"/>
+<br><sub>The Applications tab behind it (same sample data): one row per application, written and updated entirely by the script. A row is flagged for review (yellow) when the email leaves something unclear, like here where the role wasn't named.</sub>
+</p>
+
 ## How It Works
 
 <p align="center">
