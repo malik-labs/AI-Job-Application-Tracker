@@ -28,7 +28,7 @@ I apply to a lot of first-line IT roles, and keeping track of who replied, who r
 
 <p align="center">
 <img src="images/dashboard.png" alt="Job Search HQ dashboard: KPI cards, pipeline bars, upcoming deadlines and latest activity"/>
-<br><sub>The live dashboard with 97 applications tracked. Company names and email addresses in my screenshots have been changed for privacy.</sub>
+<br><sub>The dashboard with sample data (a typical mid-search pipeline) so every stage and the Coming up list are visible. Company names in my screenshots are fictional and email addresses are hidden.</sub>
 </p>
 
 ## How It Works
