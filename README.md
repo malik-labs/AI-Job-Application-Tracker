@@ -15,11 +15,20 @@
 <img src="https://img.shields.io/badge/Status-Live-2EA043?style=flat" alt="Live"/>
 </p>
 
+<p align="center">
+<a href="#how-it-works">How it works</a> ·
+<a href="#discord-alerts">Discord alerts</a> ·
+<a href="#setup-guide">Setup guide</a> ·
+<a href="#how-the-microsoft-graph-connection-works">Microsoft Graph</a> ·
+<a href="#security-and-privacy">Security</a> ·
+<a href="#what-i-learned">What I learned</a>
+</p>
+
 I apply to a lot of first-line IT roles, and keeping track of who replied, who rejected me and which assessment was due when was turning into a mess. So I built a system that does it for me. Every job email that lands in my Hotmail applications inbox is read directly through the **Microsoft Graph API**, understood by an AI model and turned into a structured row in a Google Sheet. Every change is posted to Discord, and I get reminders before every deadline. It runs entirely in the cloud on Google Apps Script, signed in to my mailbox once with **OAuth 2.0** through a free **Microsoft Entra ID** app registration, so there's no server to host and it works with my PC switched off.
 
 <p align="center">
 <img src="images/dashboard.png" alt="Job Search HQ dashboard: KPI cards, pipeline bars, upcoming deadlines and latest activity"/>
-<br><sub>The live dashboard after its first real run. Company names and email addresses in my screenshots have been changed for privacy.</sub>
+<br><sub>The live dashboard with 97 applications tracked. Company names and email addresses in my screenshots have been changed for privacy.</sub>
 </p>
 
 ## How It Works
@@ -79,10 +88,12 @@ The first version was a working but plain spreadsheet. I then added a design lay
 ## Discord Alerts
 
 <p align="center">
-<img src="images/discord-alerts.png" alt="Discord channel: connection test, a self-reported error, and a new application alert with summary and email link"/>
+<img src="images/discord-alerts.png" alt="Discord channel: three new application alerts, each with company, role, status, location, AI summary and a link to the email in Outlook"/>
 </p>
 
-The first message is the connection test from `setup`. The 🛠️ message is a safety net doing its job: Discord briefly rate-limited the webhook (error 1015), and instead of failing silently the tracker reported it. That led me to add an **outbox**: alerts that can't be delivered are saved and re-sent in order on the next run, so none are lost. The last message is a real application alert, with the company, role, what happened and a link that opens the original email.
+Every alert says **who** (company and role, marked *new* the first time), **what happened** (here, *Application received*), **where** the job is based when the email says so, the AI's one-line summary, and a link that opens the original email in Outlook. Status changes, deadlines and reminders arrive in the same channel.
+
+Early on, Discord briefly rate-limited the webhook (error 1015) and an alert was lost. Instead of failing silently, the tracker reported the problem to me, and that led me to add an **outbox**: an alert that can't be delivered is saved and re-sent in order on the next run, so none go missing.
 
 ## The Audit Trail
 
@@ -125,7 +136,27 @@ The OpenAI account is **prepaid with auto-reload turned off**, so spending can n
 
 ## Setup Guide
 
-The full setup takes about 35 minutes. I've only included screenshots for the steps that aren't obvious, and private details in them (email addresses, IDs, sign-in codes and names) have been replaced.
+The full setup takes about 35 minutes. It has three parts. The first two each produce a value (a webhook URL, an API key and a client ID) that you store in the Apps Script project:
+
+```mermaid
+flowchart LR
+    subgraph S1["1 · Accounts and keys"]
+        direction TB
+        D["Discord webhook"]
+        O["OpenAI API key"]
+    end
+    subgraph S2["2 · Microsoft Entra ID"]
+        direction TB
+        AZ["Free Azure account"] --> REG["App registration<br/>personal accounts<br/>public client"]
+    end
+    subgraph S3["3 · Google Apps Script"]
+        direction TB
+        SH["Sheet + Code.gs"] --> SP["Script Properties<br/>webhook URL · API key<br/>client ID"] --> SU["Run setup"] --> CH["connectHotmail<br/>device-code sign-in"]
+    end
+    S1 --> S2 --> S3 --> LIVE(["Live: Hotmail checked<br/>every 10 minutes"])
+```
+
+I've only included screenshots for the steps that aren't obvious, and private details in them (email addresses, IDs, sign-in codes and names) have been replaced.
 
 **Accounts and keys**
 1. [Create a Discord webhook](#step-1-create-a-discord-webhook)
@@ -263,6 +294,27 @@ Select **`styleTracker`** in the function picker and click Run to build the Dash
 ---
 
 ## How the Microsoft Graph Connection Works
+
+```mermaid
+sequenceDiagram
+    participant AS as Apps Script
+    participant ID as Microsoft identity platform
+    participant U as You, in any browser
+    participant G as Microsoft Graph
+    AS->>ID: POST /devicecode (client ID, scopes)
+    ID-->>AS: device code + one-time user code
+    AS-->>U: user code posted to Discord and the log
+    U->>ID: microsoft.com/link, enter code, sign in, consent
+    loop until approved
+        AS->>ID: POST /token (device code)
+    end
+    ID-->>AS: access token + refresh token
+    AS->>G: GET /me (is this the job inbox?)
+    loop every 10 minutes
+        AS->>G: GET /me/messages (new since last check)
+        G-->>AS: new emails as plain text
+    end
+```
 
 - **Authentication:** the OAuth 2.0 device authorization grant against the `/consumers` authority (`login.microsoftonline.com/consumers/oauth2/v2.0`). `connectHotmail` requests a device code, posts it to Discord and the log, then polls the token endpoint (respecting `authorization_pending` and `slow_down`) until you approve.
 - **Tokens:** no password or client secret exists anywhere. Only a refresh token is stored, in Script Properties, and Microsoft rotates it on every use. Access tokens last about an hour, are cached and refreshed automatically, and a `401` is retried once with a fresh token.
