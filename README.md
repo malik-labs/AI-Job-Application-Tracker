@@ -47,19 +47,6 @@ I apply to a lot of roles, and keeping track of who replied, who rejected me and
 3. **Remind (daily at 10:00):** rows that still need action get a reminder **7, 4 and 1 days** before the deadline and on the day itself, and never twice for the same threshold.
 4. **Safety nets (always on):** failures alert me, a stuck email gets quarantined after 3 tries instead of blocking the queue, Discord alerts that get rate-limited are queued and re-sent, and if Microsoft ever revokes the sign-in I get a "reconnect" alert.
 
-## Skills Demonstrated
-
-- **Identity and access management:** a Microsoft Entra ID app registration for personal Microsoft accounts, the **OAuth 2.0 device authorization grant** (device-code flow, RFC 8628), a **public client** with no client secret, **least-privilege delegated scopes** (`Mail.Read`, read-only), and **refresh-token rotation**
-- **REST API integration:** Microsoft Graph (OData `$filter`, `$orderby`, `$select`, paging with `@odata.nextLink`), OpenAI Chat Completions in JSON mode and Discord webhooks, with retries, back-off and `429 retry_after` handling
-- **Event-driven automation design:** time-driven triggers, idempotent processing (RFC 5322 `Message-ID` de-duplication plus a one-hour overlap window so no email is ever missed or handled twice), and a script lock so runs can't overlap
-- **AI guardrails:** a strict output schema, email content treated as untrusted input (prompt-injection defence), and every AI field checked by code before it can change a record
-- **Data integrity rules:** a status state machine that blocks downgrades (a late "thanks for applying" can't undo an interview invite), company and role matching with name normalisation (location breaks ties when the same role exists in two offices), and review flags instead of guesses
-- **Safe schema migrations:** adding the LOCATION column upgrades an existing sheet in place: data, dropdowns and dashboard formulas shift across automatically, and an unrecognised layout is refused rather than written to
-- **Secrets management:** API keys, the client ID and OAuth tokens kept in Script Properties, never in the source code, on a prepaid AI account that can't overspend
-- **Reliability engineering:** a Discord outbox that queues and retries rate-limited alerts in order, de-duplicated error alerts, an email fallback, poison-message quarantine and run time and AI-call budgets per run
-- **Spreadsheet engineering:** data validation, conditional formatting and a live dashboard built entirely from formulas (`FILTER`, `SORTN`, `SPARKLINE`, `SUMPRODUCT`)
-- **Debugging in production:** found and fixed a bug where new rows landed at row 1001 (see [What I Learned](#what-i-learned))
-
 ## Environments and Technologies Used
 
 - Google Apps Script (V8 JavaScript runtime) and time-driven triggers
@@ -382,6 +369,19 @@ The **Job Tracker** menu in the sheet has *Run setup*, *Check emails now*, *Send
 - "Possible miss" alert: if the AI ignores an email containing words like *interview* or *offer*, ping me anyway
 - Weekly summary message (applications sent, response rate, upcoming deadlines)
 - Test the cheaper GPT-5.4 nano model against a week of logged emails before switching
+
+## Skills Demonstrated
+
+- **Identity and access management:** a Microsoft Entra ID app registration for personal Microsoft accounts, the **OAuth 2.0 device authorization grant** (device-code flow, RFC 8628), a **public client** with no client secret, **least-privilege delegated scopes** (`Mail.Read`, read-only), and **refresh-token rotation**
+- **REST API integration:** Microsoft Graph (OData `$filter`, `$orderby`, `$select`, paging with `@odata.nextLink`), OpenAI Chat Completions in JSON mode and Discord webhooks, with retries, back-off and `429 retry_after` handling
+- **Event-driven automation design:** time-driven triggers, idempotent processing (RFC 5322 `Message-ID` de-duplication plus a one-hour overlap window so no email is ever missed or handled twice), and a script lock so runs can't overlap
+- **AI guardrails:** a strict output schema, email content treated as untrusted input (prompt-injection defence), and every AI field checked by code before it can change a record
+- **Data integrity rules:** a status state machine that blocks downgrades (a late "thanks for applying" can't undo an interview invite), company and role matching with name normalisation (location breaks ties when the same role exists in two offices), and review flags instead of guesses
+- **Safe schema migrations:** adding the LOCATION column upgrades an existing sheet in place: data, dropdowns and dashboard formulas shift across automatically, and an unrecognised layout is refused rather than written to
+- **Secrets management:** API keys, the client ID and OAuth tokens kept in Script Properties, never in the source code, on a prepaid AI account that can't overspend
+- **Reliability engineering:** a Discord outbox that queues and retries rate-limited alerts in order, de-duplicated error alerts, an email fallback, poison-message quarantine and run time and AI-call budgets per run
+- **Spreadsheet engineering:** data validation, conditional formatting and a live dashboard built entirely from formulas (`FILTER`, `SORTN`, `SPARKLINE`, `SUMPRODUCT`)
+- **Debugging in production:** found and fixed a bug where new rows landed at row 1001 (see [What I Learned](#what-i-learned) above)
 
 ## How It Was Built
 
