@@ -1,7 +1,7 @@
 <h1 align="center">AI Application Tracker</h1>
 
 <p align="center">
-<b>A serverless automation that reads my job emails with AI, keeps a live tracker up to date and alerts me on Discord. 
+<b>A serverless automation that reads my job emails with AI, keeps a live tracker up to date and alerts me on Discord. Zero servers, £0 hosting.</b>
 </p>
 
 <p align="center">
